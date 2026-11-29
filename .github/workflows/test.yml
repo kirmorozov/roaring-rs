@@ -358,12 +358,29 @@ jobs:
         run: cargo install cargo-fuzz
 
       - name: Setup Cache for corpus and artifacts
+        # `key: always` on its own means the corpus never moves: actions/cache never writes over an
+        # existing key, so every run restores the archive the very first run stored, and whatever new
+        # coverage it reaches - or crash it reproduces - dies with the runner. The key changes per run
+        # so a new archive is written, and restore-keys walks back to the newest one that exists so
+        # the corpus still carries forward instead of starting from nothing.
         uses: actions/cache@v4
         with:
-          key: always
+          key: fuzz-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            fuzz-${{ runner.os }}-
           path: |
             fuzz/artifacts
             fuzz/corpus
 
       - name: Run Fuzzer vs croaring for 15 minutes
         run: cargo fuzz run against_croaring -- -timeout=5 -max_total_time=900
+
+      # the point of fuzzing is the crash, so it has to outlive the runner: a repro under
+      # fuzz/artifacts is uploaded whether the job failed on it or recovered it later
+      - name: Upload crash artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
