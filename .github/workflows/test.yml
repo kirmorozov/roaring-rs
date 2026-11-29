@@ -131,10 +131,13 @@ jobs:
   # - has to be what picks the kernel, and generic is also the codegen a plain `cargo build --release`
   # gives a user who passed no flags at all. The two legs at the bottom add the builds where flags do
   # decide the code: `native`, and an explicit `+sve2`.
+  #
+  # No `needs:`: this job compiles and runs nothing that the x86 `build` job's result can invalidate,
+  # so waiting behind that matrix would only delay the one answer an arm64 branch needs earliest.
+  # The runner minutes cost the same either way.
   aarch64:
     name: aarch64 (SVE2, ${{ matrix.rust }})
     runs-on: ubuntu-24.04-arm
-    needs: build
     strategy:
       matrix:
         rust:
@@ -166,9 +169,11 @@ jobs:
       # `is_aarch64_feature_detected!` and a `getauxval` dispatch read, and PR_SVE_GET_VL is the
       # vector length in bytes: 16 is VL=128, which is what every platform we ship to has - DGX
       # Spark, Graviton4, Graviton5 - so a run that prints 16 checks the kernels on a second SVE2
-      # machine beside the bench box. Neither number is a condition for running the tests: a runner
-      # with no SVE at all has to pass them through the NEON/scalar fallbacks, so nothing below is
-      # ever guarded on SVE being present - that would make the green meaningless.
+      # machine beside the bench box. If a runner ever prints 32, that is a width we never planned
+      # for and nobody has measured: worth saying so out loud here, not coverage anyone depends on.
+      # Neither number is a condition for running the tests: a runner with no SVE at all has to pass
+      # them through the NEON/scalar fallbacks, so nothing below is ever guarded on SVE being present
+      # - that would make the green meaningless.
       - name: Report runner CPU capabilities
         id: caps
         run: |
@@ -256,6 +261,18 @@ jobs:
         run: |
           cargo test -p roaring --release
           cargo test -p roaring --release --no-default-features
+
+      - name: Which kernel path the tests took
+        # The probe above says what this CPU can do and what the build flags promise; neither says
+        # which kernel the suite actually executed. This test prints what the gate saw at run time -
+        # the features `is_aarch64_feature_detected!` reported, the vector length the kernels
+        # derived, and whether a real call took the SVE kernel or the NEON/scalar fallback.
+        # `|| true`: the test comes with the arm64 kernel work, so until it exists, and on every
+        # branch that never adds it, this step is a note rather than a red job. The filter is the
+        # test's name, agreed with the author of the kernels: if it is ever renamed, change the
+        # filter here too - a filter that matches nothing prints nothing and exits 0, which would
+        # leave this step looking like a passing diagnostic that measured nothing.
+        run: cargo test -p roaring --release -- --nocapture report_cpu_features || true
 
       # What a user who builds with `-C target-cpu=native` gets: LLVM may use everything rustc
       # derives from this runner's CPU, including inside portable code that has no runtime guard
