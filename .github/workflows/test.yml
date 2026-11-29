@@ -118,15 +118,21 @@ jobs:
         if: matrix.features == 'no-std'
         run: cargo test -p roaring --no-default-features
 
-  # Native arm64 coverage. The jobs above run on x86_64, so they never compile a single line of
-  # `#[cfg(target_arch = "aarch64")]` code: without this job nothing in CI says the arm64 paths
-  # even build, let alone run. GitHub-hosted arm64 runners are free for public repos.
+  # Correctness on real arm64 hardware, and nothing else. The jobs above run on x86_64, so they never
+  # compile a single line of `#[cfg(target_arch = "aarch64")]` code: without this job nothing in CI
+  # says the arm64 paths even build, let alone run. GitHub-hosted arm64 runners are free for public
+  # repos, and the pool is Neoverse-N2 - SVE2 at VL=128, the same ISA tier and vector length as the
+  # DGX Spark and Graviton4/5 on a different microarchitecture - so the kernels get checked on a
+  # second SVE2 machine, not only on the bench box. Timings from shared runners are meaningless, so
+  # nothing here measures anything: the Spark rig is the only source of numbers.
   #
-  # The build uses `-C target-cpu=generic`, not `native` like the jobs above: the SVE2 kernels are
-  # reached through `is_aarch64_feature_detected!`, so the runtime dispatch - not the build flags -
-  # has to be what picks the kernel. It is also the codegen a plain `cargo build --release` gets,
-  # i.e. what a Graviton2 user runs, so the portable path is verified on real hardware too.
+  # The default flags are `-C target-cpu=generic`, not `native` like the jobs above: the SVE2 kernels
+  # are reached through `is_aarch64_feature_detected!`, so the runtime dispatch - not the build flags
+  # - has to be what picks the kernel, and generic is also the codegen a plain `cargo build --release`
+  # gives a user who passed no flags at all. The two legs at the bottom add the builds where flags do
+  # decide the code: `native`, and an explicit `+sve2`.
   aarch64:
+    name: aarch64 (SVE2, ${{ matrix.rust }})
     runs-on: ubuntu-24.04-arm
     needs: build
     strategy:
@@ -200,15 +206,32 @@ jobs:
           vl = vl if vl and vl > 0 else 0
           print("SVE vector length = %d bytes (%d bits)" % (vl, vl * 8))
           sve2 = is_aarch64 and bool(hwcap2 >> 1 & 1)
-          print("SVE2 codegen leg below:", "runs" if sve2 else "SKIPPED, this runner has no SVE2")
+          print("SVE2 legs below:", "run" if sve2 else "SKIPPED, this runner has no SVE2")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write("sve=%s\nsve2=%s\nvl=%d\n" % (bool(hwcap >> 22 & 1), sve2, vl))
           PY
           echo "=== rustc -C target-cpu=native ==="
-          features=$(rustc --print cfg -C target-cpu=native | grep -c '^target_feature=' || true)
-          echo "$features target features: if 0, rustc cannot identify this runner's CPU and" \
-            "target-cpu=native compiles the same code as generic (measured on ubuntu-24.04-arm," \
-            "which is why the leg below asks for +sve2 explicitly instead of native)"
+          # note the quotes: rustc prints target_feature="sve2", so a pattern without them matches
+          # nothing and makes every feature look absent
+          rustc --print cfg -C target-cpu=native | grep -E 'target_feature="(neon|sve|sve2|i8mm|bf16)"' || echo "  (none of neon/sve/sve2/i8mm/bf16)"
+          echo "  rustc derives $(rustc --print cfg -C target-cpu=native | grep -c '^target_feature=') target features from this runner's CPU;" \
+            "0 would mean it cannot identify it and native is just generic here"
+          echo "=== tier each leg compiles into ==="
+          # The two questions the tests cannot answer on their own, one line per set of build flags:
+          # what the `no_std` path's compile-time gate promises, and what the `std` path's runtime
+          # detection actually reports on this machine. Compiled per leg, so each leg prints its own.
+          cat > "$RUNNER_TEMP/tier.rs" <<'RS'
+          fn main() {
+              println!(
+                  "cfg!(target_feature = \"sve2\") = {} ; is_aarch64_feature_detected!(\"sve2\") = {}",
+                  cfg!(target_feature = "sve2"),
+                  std::arch::is_aarch64_feature_detected!("sve2"),
+              );
+          }
+          RS
+          rustc -o "$RUNNER_TEMP/tier" "$RUNNER_TEMP/tier.rs"
+          echo -n "generic (job default flags): "
+          "$RUNNER_TEMP/tier"
 
       - name: Check
         # clippy will also do a build check, so no separate `cargo check` here either.
@@ -230,17 +253,36 @@ jobs:
           cargo test -p roaring --release
           cargo test -p roaring --release --no-default-features
 
-      # The rig's `sve2` variant, on hardware that has SVE2: LLVM emits SVE2 for the whole build, and
-      # under `no_std` the compile-time `cfg!(target_feature = "sve2")` gate - the fallback the
-      # runtime dispatch cannot use there - goes true, so those kernels run too. This is the one leg
-      # gated on the probe above, because it is the one that would take an illegal instruction on a
-      # CPU without SVE2; the probe prints a loud SKIPPED line when it is absent, so a run that did
-      # not cover SVE2 never looks like one that did. The two Test steps above run either way.
+      # What a user who builds with `-C target-cpu=native` gets: LLVM may use everything rustc
+      # derives from this runner's CPU, including inside portable code that has no runtime guard
+      # around it. Same commands, new build graph, so it costs one rebuild; stable only.
+      - name: Test release with native target features
+        if: matrix.rust == 'stable'
+        env:
+          RUSTFLAGS: "-C target-cpu=native -C opt-level=3"
+        run: |
+          rustc -o "$RUNNER_TEMP/tier-native" "$RUNNER_TEMP/tier.rs"
+          echo -n "native leg: "
+          "$RUNNER_TEMP/tier-native"
+          cargo test -p roaring --release
+          cargo test -p roaring --release --no-default-features
+
+      # The rig's `sve2` variant, and the leg that pins the tier instead of asking for whatever the
+      # runner turns out to be: `-C target-feature=+sve2` covers SVE2 codegen even on a runner where
+      # rustc cannot identify the CPU, and it is the only thing that turns the `no_std` path's
+      # compile-time `cfg!(target_feature = "sve2")` gate on - without it that gate is never executed
+      # in CI. Gated on the probe because it is the leg that would take an illegal instruction on a
+      # CPU without SVE2; when the probe finds no SVE2 it prints a loud SKIPPED line, so a run that
+      # did not cover SVE2 never looks like one that did. The Test steps above run either way: a
+      # machine without SVE2 has to pass through the fallbacks, which is a correctness case.
       - name: Test release with SVE2 codegen
         if: matrix.rust == 'stable' && steps.caps.outputs.sve2 == 'true'
         env:
           RUSTFLAGS: "-C target-cpu=generic -C target-feature=+sve2 -C opt-level=3"
         run: |
+          rustc -o "$RUNNER_TEMP/tier-sve2" "$RUNNER_TEMP/tier.rs"
+          echo -n "sve2 leg: "
+          "$RUNNER_TEMP/tier-sve2"
           cargo test -p roaring --release
           cargo test -p roaring --release --no-default-features
 
