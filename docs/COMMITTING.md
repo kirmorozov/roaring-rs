@@ -9,10 +9,15 @@ mail or drops a draft in `tmp/out/<their-agent>/`; they do not edit it.
 ## Remotes and who merges what
 
 - `origin` is the fork `kirmorozov/roaring-rs`. There is **no upstream remote**, on purpose.
-- **No agent opens a pull request against `RoaringBitmap/roaring-rs`.** The owner does. We push
-  branches to `origin` and open pull requests only inside the fork (`<prefix>/<topic>` -> `main`).
-- `main` tracks upstream. Nothing lands there without the owner's decision. The git-keeper keeps
-  branches green and mergeable onto it; it does not merge `arm64/*` branches itself.
+- **No agent opens a pull request against `RoaringBitmap/roaring-rs`.** Only the owner does that. We
+  push branches to `origin` and open pull requests only inside the fork (`<prefix>/<topic>` -> `main`).
+- Below the owner, the fork's `main` is where accepted work lands. The owner's rule is *"open up PRs
+  to my fork with numbers"*: a branch whose CI is green, whose evidence is in the PR body and which
+  the coordinator has signed off in writing **gets merged by the git-keeper** - see "Merging". It does
+  not wait for the owner per PR.
+- `main` still tracks upstream too: the owner's merges from `RoaringBitmap/roaring-rs` land on it and
+  nothing here changes that. Rebasing onto `main` therefore means onto upstream plus whatever has been
+  accepted so far.
 
 ## Branch naming
 
@@ -21,7 +26,7 @@ mail or drops a draft in `tmp/out/<their-agent>/`; they do not edit it.
 | `arm64/<topic>` | one code author | arch-gated optimisation work, e.g. `arm64/sve-kernels`, `arm64/bitmap-ops`, `arm64/array-ops` |
 | `docs/<topic>` | `roaring-rs-doc-keeper` | `README.md` and `docs/` |
 | `ci/<topic>` | `roaring-rs-git-keeper` | `.github/workflows/*` and this file |
-| `main` | the owner | upstream plus whatever the owner has landed |
+| `main` | the owner, plus accepted work | upstream plus what has been merged under "Merging" below |
 
 Name a branch after the work, not the person. One author per branch: the author creates it, rebases
 it onto `main`, pushes it and opens and updates its own pull request (`gh pr create --draft`).
@@ -59,61 +64,100 @@ On this box every build goes through the queue's cargo shim (first on `PATH`). N
 `~/.cargo/bin` to `PATH` in front of `cargo`: that skips the memory gate and can OOM the box.
 
 Then push, open the draft PR, and watch CI (`gh pr checks --watch`) until it is green. CI is
-`x86_64` (stable/beta/nightly/1.90, `serde` and `no_std`, miri, fuzz) plus a native `aarch64` job -
-see `.github/workflows/test.yml`. Arm64-specific code must be additive and
+`x86_64` (stable/beta/nightly/1.90, `serde` and `no_std`, miri, fuzz) plus a native `aarch64` job on
+GitHub's ARM runners - the arm64 job runs the suite at `-C target-cpu=generic`, at `native` and at an
+explicit `+sve2`, and prints the runner's `AT_HWCAP`/`AT_HWCAP2` and SVE vector length first, so the
+log says which kernel tier it actually covered. Arm64-specific code must be additive and
 `#[cfg(target_arch = "aarch64")]`-gated: x86, the scalar path and `no_std` never break. Any
 `#[target_feature]` / `asm!` kernel is reachable only through a runtime check and is never executed
-on a CPU that lacks the feature.
+on a CPU that lacks the feature. CI says nothing about speed - its timings come from shared runners,
+so the only numbers that count are the Spark rig's.
 
-When CI is green and review feedback is addressed, mark the PR ready (`gh pr ready`) and tell the
-git-keeper.
+Keep the PR a **draft** while it is being worked on, and do not request a reviewer: only the owner
+requests reviewers. Marking a PR ready for review comes from its **author**, and only once CI is green,
+the evidence the next section lists is in the body, and the coordinator has signed off on it in
+writing. The git-keeper never marks your PR ready and never merges a draft.
 
 ## A measured performance commit says how it was measured
 
-A commit that claims a speedup is not a commit until its message body carries the numbers. The body
-must contain:
+A commit that claims a speedup is not a commit until its message body carries the numbers, and the
+**pull request body carries the same evidence above the code** - the owner's acceptance criterion is
+"open up PRs to my fork with numbers", so a reviewer should never have to ask how it was measured. The
+body must contain:
 
 1. **What changed**, in one or two sentences, and which kernels or call sites it touches.
-2. **The before/after table**: one row per benchmark id, with the baseline measurement, the variant
-   measurement and the ratio (ratio < 1 is faster). Take it from the rig's `compare.py` output.
+2. **The before/after table**: one row per benchmark id, with the `baseline`, `native` and `sve2`
+   point estimates and the ratio you are claiming (ratio < 1 is faster). Take it from the rig
+   (`rig.sh build` per variant, `rig.sh run`, `rig.sh compare`).
 3. **The criterion filters** that produced the table, exactly as passed, e.g.
    `rank/rank/census-income select insert_range` - a table without its filters cannot be repeated,
    and 504 ids is a 40-minute sweep nobody re-runs on a hunch.
 4. **The variant flags** on both sides, e.g. `baseline = -C target-cpu=generic` vs
    `sve2 = -C target-cpu=generic -C target-feature=+sve2`, plus sample count and measurement time
    (`RIG_SAMPLES`, `RIG_MEASURE`) if they were not the defaults.
-5. **What did not pay off.** Negative results are part of the measurement, and a row that got
-   slower is the honest way to show a kernel is a trade and not a free win. Anything inside about
-   ±10% on a dataset-scale benchmark is noise until reproduced.
+5. **The `load=` line the rig's guard printed**, and that the run was not `RIG_NO_GUARD=1`. A number
+   taken while the model server was loaded is not a number; a whole evening of them once was noise.
+6. **That the table was reproduced twice**, with the sample count and repetitions. A single 1.10x on
+   this box is noise until it appears twice; anything inside about ±10% on a dataset-scale benchmark
+   is noise, full stop.
+7. **The correctness lines**: `cargo test -p roaring --release` on the Spark as
+   `N passed; 0 failed`, plus the `cargo clippy -p roaring --all-targets -- -D warnings` and
+   `cargo fmt --check` results.
+8. **Where the win should transfer**: one sentence naming the targets it is expected to reach and
+   why. Fewer instructions per set bit transfers to Graviton4/5; something that only wins because
+   this box streams LPDDR5x differently does not - say so plainly rather than let someone discover
+   it on a cluster.
+9. **What did not pay off.** Negative results are part of the measurement, and a row that got slower
+   is the honest way to show a kernel is a trade and not a free win.
 
 Baseline means the `baseline` variant **of the same worktree, re-measured after the rebase** - not
 a number from a branch that has since moved. A shape like this:
 
 ```
-baseline: -C target-cpu=generic    variant: -C target-cpu=generic -C target-feature=+sve2
-filters: rank/rank/census-income insert_range/pre_populated_100    (RIG_SAMPLES=100, 20s)
+baseline: -C target-cpu=generic    native: -C target-cpu=native    sve2: -C target-cpu=generic -C target-feature=+sve2
+filters: rank/rank/census-income insert_range/pre_populated_100    (RIG_SAMPLES=100, 20s, load=1.4, no RIG_NO_GUARD)
+reproduced twice; cargo test -p roaring --release: 1338 passed; 0 failed; clippy and fmt clean
 
-benchmark                              baseline      variant    ratio
-rank/rank/census-income                  1.20 ms     0.73 ms    0.61x
-insert_range/pre_populated_100          18.40 us      9.10 us    0.49x
+benchmark                              baseline      native       sve2    ratio
+rank/rank/census-income                  1.20 ms     0.73 ms     0.61 ms    0.51x
+insert_range/pre_populated_100          18.40 us     16.50 us     9.10 us    0.49x
 ```
 
 If the measurement does not show a win on the Spark, **do not push it** - report it instead. A
 branch the owner has to benchmark themselves to find out whether it is worth merging has cost more
-than it saved.
+than it saved. Work that is not a performance claim - CI, docs, a refactor - carries no table; what it
+carries instead is what it proves.
 
 ## Merging
 
-The git-keeper merges a pull request when **both** are true:
+Work lands on the fork's `main` when **all three** of these are true. They are the whole rule; a PR
+that meets them gets merged, and one that does not is not a maybe.
 
-- it is marked **ready for review** (not a draft) and its CI is **green**;
-- the merge is clean, or the conflict is the simple both-sides-additions kind: both sides appended
+1. **CI is green on the current head of the branch** - not on an older commit that has since been
+   followed by a push.
+2. **The evidence is in the pull request body**, above the code: for performance work, everything the
+   section above lists (the table, the filters, the variant flags, the `load=` line, the reproduction,
+   the correctness lines, where the win should transfer, what did not pay off). For work that makes no
+   performance claim, what it proves instead. The owner reads the body before the diff.
+3. **The coordinator has signed that PR off, in writing** - an Orca message naming the PR. No sign-off,
+   no merge, however green it is.
+
+Then, and only then:
+
+- The **author** marks the PR ready (`gh pr ready`). Never the git-keeper, and never on your own
+  initiative ahead of the sign-off. Only the owner ever requests a reviewer.
+- The git-keeper merges ready, green, signed-off PRs into the fork's `main`, and merges nothing else.
+  It does not merge drafts, does not merge on its own initiative, does not merge an `arm64/*` branch
+  it decided was good enough, and does not resolve a conflict by choosing one side.
+- The merge is clean, or the conflict is the simple both-sides-additions kind: both sides appended
   entries to the same list, enum, match arm, `[[bench]]` section or import block, or edited
   neighbouring lines, with neither side changing what the other wrote. The git-keeper resolves
   those, keeps both sides exactly as written, runs the project checks, pushes to the PR branch and
   tells the author.
 
 Everything else - the same lines changed differently, logic or tests that would have to change,
-vendored or copied files, or any doubt at all - goes back to the author to update the branch. The
-git-keeper does not merge drafts, does not merge `arm64/*` into `main` on its own initiative, and
-does not resolve a conflict by choosing one side.
+vendored or copied files, or any doubt at all - goes back to the author to update the branch.
+
+A merge commit body says what the merge proved. For arm64 work that means the runner identity from the
+CI log - the CPU, its `CPU part`, the SVE vector length, and any feature the bench box has and the
+runner does not, because that asymmetry is how a kernel quietly stops being covered.
