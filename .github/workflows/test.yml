@@ -116,6 +116,85 @@ jobs:
         if: matrix.features == 'no-std'
         run: cargo test -p roaring --no-default-features
 
+  # Native arm64 coverage. The jobs above run on x86_64, so they never compile a single line of
+  # `#[cfg(target_arch = "aarch64")]` code: without this job nothing in CI says the arm64 paths
+  # even build, let alone run. GitHub-hosted arm64 runners are free for public repos.
+  #
+  # The build uses `-C target-cpu=generic`, not `native` like the jobs above: the SVE2 kernels are
+  # reached through `is_aarch64_feature_detected!`, so the runtime dispatch - not the build flags -
+  # has to be what picks the kernel. It is also the codegen a plain `cargo build --release` gets,
+  # i.e. what a Graviton2 user runs, so the portable path is verified on real hardware too.
+  aarch64:
+    runs-on: ubuntu-24.04-arm
+    needs: build
+    strategy:
+      matrix:
+        rust:
+          - stable
+          # When changing this value don't forget to change the `package.rust-version` field in
+          # `roaring/Cargo.toml`!!!
+          - 1.90.0
+    env:
+      RUSTFLAGS: "-C target-cpu=generic -C opt-level=3"
+
+    steps:
+      - name: Checkout roaring-rs
+        uses: actions/checkout@v4
+
+      - name: Initialize rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+
+      # Unlike the jobs above this one does not key the cache on the runner's target features:
+      # everything here is built `-C target-cpu=generic`, so the artifacts are portable across
+      # arm64 runners and cargo's own fingerprints (which include RUSTFLAGS) do the rest
+      - name: Caching
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-generic
+
+      # AT_HWCAP/AT_HWCAP2 are exactly what `is_aarch64_feature_detected!` and a `getauxval`
+      # dispatch read, so this is the runner's own answer to "which kernels did the steps below
+      # actually execute". A runner without SVE2 makes the SVE2 tests pass by falling back.
+      - name: Report runner CPU capabilities
+        run: |
+          uname -m
+          lscpu | grep -E '^(Architecture|Model name|Flags)' || true
+          LD_SHOW_AUXV=1 /bin/true 2>&1 | grep -E 'AT_HWCAP' || true
+          rustc --print cfg -C target-cpu=native | grep -E 'target_feature=(neon|sve|sve2|i8mm)' || echo "no sve/sve2/neon in native cfg"
+
+      - name: Check
+        # clippy will also do a build check, so no separate `cargo check` here either.
+        # MSRV clippy is the x86 `build` job's business; what MSRV has to prove on arm64 is that
+        # the `cfg(target_arch = "aarch64")` code compiles and runs, which the Test steps do.
+        if: matrix.rust == 'stable'
+        run: |
+          cargo clippy -p roaring --all-targets -- -D warnings
+          cargo clippy -p roaring --all-targets --no-default-features -- -D warnings
+
+      - name: Test
+        run: |
+          cargo test -p roaring
+          cargo test -p roaring --no-default-features
+
+      - name: Test release
+        # the debug profile keeps `debug_assertions` on; this one is the build users actually ship
+        run: |
+          cargo test -p roaring --release
+          cargo test -p roaring --release --no-default-features
+
+      # What a Spark/Graviton user gets: LLVM may use everything this runner has, and under
+      # `no_std` the compile-time `cfg!(target_feature = "sve2")` gate goes true on an SVE2 runner,
+      # so that path runs for real here. Only on stable, a rebuild per RUSTFLAGS.
+      - name: Test release with native target features
+        if: matrix.rust == 'stable'
+        env:
+          RUSTFLAGS: "-C target-cpu=native -C opt-level=3"
+        run: |
+          cargo test -p roaring --release
+          cargo test -p roaring --release --no-default-features
+
   miri:
     runs-on: ubuntu-latest
     needs: build
