@@ -7,6 +7,8 @@ on:
     branches:
       - main
   merge_group:
+  # so a branch can be re-run without an empty commit
+  workflow_dispatch:
 
 name: Continuous integration
 
