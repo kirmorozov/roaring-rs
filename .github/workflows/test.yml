@@ -154,9 +154,9 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
 
-      # Unlike the jobs above this one does not key the cache on the runner's target features:
-      # everything here is built `-C target-cpu=generic`, so the artifacts are portable across
-      # arm64 runners and cargo's own fingerprints (which include RUSTFLAGS) do the rest
+      # One cache key for the whole job: the legs below differ by RUSTFLAGS and cargo rebuilds rather
+      # than reusing across them, so unlike the x86 jobs above this one does not need the runner's
+      # target features in the key
       - name: Caching
         uses: Swatinem/rust-cache@v2
         with:
@@ -164,14 +164,15 @@ jobs:
 
       # Which dispatch tier the Test steps below can actually reach. AT_HWCAP/AT_HWCAP2 are what
       # `is_aarch64_feature_detected!` and a `getauxval` dispatch read, and PR_SVE_GET_VL is the
-      # vector length in bytes: 16 means this runner is VL=128 like the DGX Spark, 32 means it is
-      # VL=256 (Graviton3), where the vector-length-agnostic SVE loops get their only coverage at
-      # that width. Neither is a condition for running the tests: a runner with no SVE at all
-      # (Graviton2) has to pass them through the NEON/scalar fallbacks, so nothing below is ever
-      # guarded on SVE being present - that would make the green meaningless.
+      # vector length in bytes: 16 is VL=128, which is what every platform we ship to has - DGX
+      # Spark, Graviton4, Graviton5 - so a run that prints 16 checks the kernels on a second SVE2
+      # machine beside the bench box. Neither number is a condition for running the tests: a runner
+      # with no SVE at all has to pass them through the NEON/scalar fallbacks, so nothing below is
+      # ever guarded on SVE being present - that would make the green meaningless.
       - name: Report runner CPU capabilities
         id: caps
         run: |
+          # shellcheck disable=SC2086  # $RUSTFLAGS below is this workflow's own fixed -C list
           echo "=== cpu ==="
           uname -m
           lscpu | grep -E '^(Architecture|Machine type|Model name|Vendor|Flags)' || true
@@ -220,6 +221,8 @@ jobs:
           # The two questions the tests cannot answer on their own, one line per set of build flags:
           # what the `no_std` path's compile-time gate promises, and what the `std` path's runtime
           # detection actually reports on this machine. Compiled per leg, so each leg prints its own.
+          # `$RUSTFLAGS` is passed by hand because it is cargo's variable: plain rustc ignores it, and
+          # a probe that forgets it measures the default flags instead of the leg it lives in.
           cat > "$RUNNER_TEMP/tier.rs" <<'RS'
           fn main() {
               println!(
@@ -229,7 +232,7 @@ jobs:
               );
           }
           RS
-          rustc -o "$RUNNER_TEMP/tier" "$RUNNER_TEMP/tier.rs"
+          rustc $RUSTFLAGS -o "$RUNNER_TEMP/tier" "$RUNNER_TEMP/tier.rs"
           echo -n "generic (job default flags): "
           "$RUNNER_TEMP/tier"
 
@@ -260,8 +263,9 @@ jobs:
         if: matrix.rust == 'stable'
         env:
           RUSTFLAGS: "-C target-cpu=native -C opt-level=3"
+        # shellcheck disable=SC2086  # $RUSTFLAGS here is this step's own fixed -C list
         run: |
-          rustc -o "$RUNNER_TEMP/tier-native" "$RUNNER_TEMP/tier.rs"
+          rustc $RUSTFLAGS -o "$RUNNER_TEMP/tier-native" "$RUNNER_TEMP/tier.rs"
           echo -n "native leg: "
           "$RUNNER_TEMP/tier-native"
           cargo test -p roaring --release
@@ -279,8 +283,9 @@ jobs:
         if: matrix.rust == 'stable' && steps.caps.outputs.sve2 == 'true'
         env:
           RUSTFLAGS: "-C target-cpu=generic -C target-feature=+sve2 -C opt-level=3"
+        # shellcheck disable=SC2086  # $RUSTFLAGS is this step's own fixed -C list
         run: |
-          rustc -o "$RUNNER_TEMP/tier-sve2" "$RUNNER_TEMP/tier.rs"
+          rustc $RUSTFLAGS -o "$RUNNER_TEMP/tier-sve2" "$RUNNER_TEMP/tier.rs"
           echo -n "sve2 leg: "
           "$RUNNER_TEMP/tier-sve2"
           cargo test -p roaring --release
