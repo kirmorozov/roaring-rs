@@ -172,7 +172,6 @@ jobs:
       - name: Report runner CPU capabilities
         id: caps
         run: |
-          # shellcheck disable=SC2086  # $RUSTFLAGS below is this workflow's own fixed -C list
           echo "=== cpu ==="
           uname -m
           lscpu | grep -E '^(Architecture|Machine type|Model name|Vendor|Flags)' || true
@@ -222,7 +221,8 @@ jobs:
           # what the `no_std` path's compile-time gate promises, and what the `std` path's runtime
           # detection actually reports on this machine. Compiled per leg, so each leg prints its own.
           # `$RUSTFLAGS` is passed by hand because it is cargo's variable: plain rustc ignores it, and
-          # a probe that forgets it measures the default flags instead of the leg it lives in.
+          # a probe that forgets it measures the default flags instead of the leg it lives in. The
+          # list is split into an array so the flags stay separate words without an unquoted expansion.
           cat > "$RUNNER_TEMP/tier.rs" <<'RS'
           fn main() {
               println!(
@@ -232,7 +232,8 @@ jobs:
               );
           }
           RS
-          rustc $RUSTFLAGS -o "$RUNNER_TEMP/tier" "$RUNNER_TEMP/tier.rs"
+          read -r -a flags <<< "$RUSTFLAGS"
+          rustc "${flags[@]}" -o "$RUNNER_TEMP/tier" "$RUNNER_TEMP/tier.rs"
           echo -n "generic (job default flags): "
           "$RUNNER_TEMP/tier"
 
@@ -263,9 +264,9 @@ jobs:
         if: matrix.rust == 'stable'
         env:
           RUSTFLAGS: "-C target-cpu=native -C opt-level=3"
-        # shellcheck disable=SC2086  # $RUSTFLAGS here is this step's own fixed -C list
         run: |
-          rustc $RUSTFLAGS -o "$RUNNER_TEMP/tier-native" "$RUNNER_TEMP/tier.rs"
+          read -r -a flags <<< "$RUSTFLAGS"
+          rustc "${flags[@]}" -o "$RUNNER_TEMP/tier-native" "$RUNNER_TEMP/tier.rs"
           echo -n "native leg: "
           "$RUNNER_TEMP/tier-native"
           cargo test -p roaring --release
@@ -283,9 +284,9 @@ jobs:
         if: matrix.rust == 'stable' && steps.caps.outputs.sve2 == 'true'
         env:
           RUSTFLAGS: "-C target-cpu=generic -C target-feature=+sve2 -C opt-level=3"
-        # shellcheck disable=SC2086  # $RUSTFLAGS is this step's own fixed -C list
         run: |
-          rustc $RUSTFLAGS -o "$RUNNER_TEMP/tier-sve2" "$RUNNER_TEMP/tier.rs"
+          read -r -a flags <<< "$RUSTFLAGS"
+          rustc "${flags[@]}" -o "$RUNNER_TEMP/tier-sve2" "$RUNNER_TEMP/tier.rs"
           echo -n "sve2 leg: "
           "$RUNNER_TEMP/tier-sve2"
           cargo test -p roaring --release
