@@ -154,15 +154,59 @@ jobs:
         with:
           key: aarch64-generic
 
-      # AT_HWCAP/AT_HWCAP2 are exactly what `is_aarch64_feature_detected!` and a `getauxval`
-      # dispatch read, so this is the runner's own answer to "which kernels did the steps below
-      # actually execute". A runner without SVE2 makes the SVE2 tests pass by falling back.
+      # Which dispatch tier the Test steps below can actually reach. AT_HWCAP/AT_HWCAP2 are what
+      # `is_aarch64_feature_detected!` and a `getauxval` dispatch read, and PR_SVE_GET_VL is the
+      # vector length in bytes: 16 means this runner is VL=128 like the DGX Spark, 32 means it is
+      # VL=256 (Graviton3), where the vector-length-agnostic SVE loops get their only coverage at
+      # that width. Neither is a condition for running the tests: a runner with no SVE at all
+      # (Graviton2) has to pass them through the NEON/scalar fallbacks, so nothing below is ever
+      # guarded on SVE being present - that would make the green meaningless.
       - name: Report runner CPU capabilities
+        id: caps
         run: |
+          echo "=== cpu ==="
           uname -m
-          lscpu | grep -E '^(Architecture|Model name|Flags)' || true
-          LD_SHOW_AUXV=1 /bin/true 2>&1 | grep -E 'AT_HWCAP' || true
-          rustc --print cfg -C target-cpu=native | grep -E 'target_feature=(neon|sve|sve2|i8mm)' || echo "no sve/sve2/neon in native cfg"
+          lscpu | grep -E '^(Architecture|Machine type|Model name|Vendor|Flags)' || true
+          grep -m1 -E '^CPU implementer|^CPU architecture|^CPU variant|^CPU part' /proc/cpuinfo || true
+          grep -E '^(CPU implementer|CPU architecture|CPU variant|CPU part|Features)' /proc/cpuinfo | sort -u || true
+          echo "=== sve / hwcap ==="
+          python3 - <<'PY' || true
+          import ctypes, ctypes.util, os, platform
+          libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+          # These bit positions are the aarch64 kernel's; AT_HWCAP/AT_HWCAP2 mean something else
+          # on every other architecture, so never decode them as if they were not.
+          is_aarch64 = platform.machine() == "aarch64"
+          aux = {}
+          with open("/proc/self/auxv", "rb") as f:
+              while True:
+                  chunk = f.read(16)
+                  if len(chunk) < 16:
+                      break
+                  key, value = int.from_bytes(chunk[:8], "little"), int.from_bytes(chunk[8:], "little")
+                  if key == 0:
+                      break
+                  aux[key] = value
+          hwcap, hwcap2 = aux.get(16, 0), aux.get(26, 0)
+          print("AT_HWCAP  =", hex(hwcap))
+          print("AT_HWCAP2 =", hex(hwcap2))
+          for name, reg, bit in [("ASIMD", hwcap, 1), ("SVE", hwcap, 22), ("SVE2", hwcap2, 1),
+                                 ("SVEAES", hwcap2, 2), ("SVEPMULL", hwcap2, 3), ("SVEBITPERM", hwcap2, 4),
+                                 ("SVEI8MM", hwcap2, 9), ("SVEBF16", hwcap2, 12), ("I8MM", hwcap2, 13),
+                                 ("BF16", hwcap2, 14)]:
+              print("  %-11s %s" % (name, is_aarch64 and bool(reg >> bit & 1)))
+          vl = libc.prctl(51, 0, 0, 0, 0)  # PR_SVE_GET_VL, bytes; -1 when SVE is absent
+          vl = vl if vl and vl > 0 else 0
+          print("SVE vector length = %d bytes (%d bits)" % (vl, vl * 8))
+          sve2 = is_aarch64 and bool(hwcap2 >> 1 & 1)
+          print("SVE2 codegen leg below:", "runs" if sve2 else "SKIPPED, this runner has no SVE2")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("sve=%s\nsve2=%s\nvl=%d\n" % (bool(hwcap >> 22 & 1), sve2, vl))
+          PY
+          echo "=== rustc -C target-cpu=native ==="
+          features=$(rustc --print cfg -C target-cpu=native | grep -c '^target_feature=' || true)
+          echo "$features target features: if 0, rustc cannot identify this runner's CPU and" \
+            "target-cpu=native compiles the same code as generic (measured on ubuntu-24.04-arm," \
+            "which is why the leg below asks for +sve2 explicitly instead of native)"
 
       - name: Check
         # clippy will also do a build check, so no separate `cargo check` here either.
@@ -184,13 +228,16 @@ jobs:
           cargo test -p roaring --release
           cargo test -p roaring --release --no-default-features
 
-      # What a Spark/Graviton user gets: LLVM may use everything this runner has, and under
-      # `no_std` the compile-time `cfg!(target_feature = "sve2")` gate goes true on an SVE2 runner,
-      # so that path runs for real here. Only on stable, a rebuild per RUSTFLAGS.
-      - name: Test release with native target features
-        if: matrix.rust == 'stable'
+      # The rig's `sve2` variant, on hardware that has SVE2: LLVM emits SVE2 for the whole build, and
+      # under `no_std` the compile-time `cfg!(target_feature = "sve2")` gate - the fallback the
+      # runtime dispatch cannot use there - goes true, so those kernels run too. This is the one leg
+      # gated on the probe above, because it is the one that would take an illegal instruction on a
+      # CPU without SVE2; the probe prints a loud SKIPPED line when it is absent, so a run that did
+      # not cover SVE2 never looks like one that did. The two Test steps above run either way.
+      - name: Test release with SVE2 codegen
+        if: matrix.rust == 'stable' && steps.caps.outputs.sve2 == 'true'
         env:
-          RUSTFLAGS: "-C target-cpu=native -C opt-level=3"
+          RUSTFLAGS: "-C target-cpu=generic -C target-feature=+sve2 -C opt-level=3"
         run: |
           cargo test -p roaring --release
           cargo test -p roaring --release --no-default-features
