@@ -211,8 +211,15 @@ jobs:
           print("SVE vector length = %d bytes (%d bits)" % (vl, vl * 8))
           sve2 = is_aarch64 and bool(hwcap2 >> 1 & 1)
           print("SVE2 legs below:", "run" if sve2 else "SKIPPED, this runner has no SVE2")
+          # Lowercase on purpose. `bool()` writes "True"/"False", and the two consumers of this value
+          # compare differently: a step's `if:` compares strings case-INSENSITIVELY, so `sve=True`
+          # still satisfies `steps.caps.outputs.sve == 'true'`, while `[ "$x" = "true" ]` inside a run
+          # block is case-sensitive and rejects it. Run 46390872641 shows what that mismatch produces:
+          # the forced-fallback step ran, skipped itself with a warning, and went green.
+          def tf(v):
+              return "true" if v else "false"
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write("sve=%s\nsve2=%s\nvl=%d\n" % (bool(hwcap >> 22 & 1), sve2, vl))
+              out.write("sve=%s\nsve2=%s\nvl=%d\n" % (tf(hwcap >> 22 & 1), tf(sve2), vl))
           PY
           echo "=== rustc -C target-cpu=native ==="
           # note the quotes: rustc prints target_feature="sve2", so a pattern without them matches
@@ -354,10 +361,14 @@ jobs:
       # put in a flag. A step called "VL=256" that silently ran at 16 would be the same lie as a
       # filter that matched no test, just told by the title instead of the output.
       #
-      # Scope, stated so nobody reads more into it: the default-feature release suite, on stable,
-      # reusing the artifacts the `Test release` step already built. Not the `--no-default-features`
-      # half (~669 more tests), not the debug profile, not the benchmarks crate. Measured cost was
-      # ~15 min on a fast x86 host; the number for GitHub's ARM pool goes in the PR body, not here.
+      # Scope, stated so nobody reads more into it: the default-feature release suite, on stable, at
+      # the job's default `-C target-cpu=generic` flags. The `+sve2` leg above rebuilds these targets,
+      # so the `--no-run` below recompiles the generic build; that rebuild is required, not incidental
+      # (see the note above the loop - binaries compiled with +sve2 would SIGILL here). Not the
+      # `--no-default-features` half (~669 more tests), not the debug profile, not the benchmarks
+      # crate. Cost on a fast x86 host was 928s (`-cpu max`) / 952s (`-cpu max,sve=off`); the step
+      # prints its own elapsed so the pool's number comes from the runner, not from an inference, and
+      # the PR body - not this comment - is where the pool's figure belongs.
       - name: Forced fallback - suite with SVE hidden
         if: matrix.rust == 'stable' && steps.caps.outputs.sve == 'true'
         run: |
@@ -367,12 +378,15 @@ jobs:
           echo "qemu: $("$qemu" --version | head -1)"
 
           # If the runner itself stopped having SVE, this leg proves nothing: hiding SVE from a
-          # process that was never offered it is not an experiment. Say so on the run instead of
-          # going green - the same rule the SVE2 codegen leg follows, inverted.
-          if [ "${{ steps.caps.outputs.sve }}" != "true" ]; then
-            echo "::warning title=forced fallback skipped::runner reports no SVE, so the qemu control is vacuous"
-            exit 0
-          fi
+          # process that was never offered it is not an experiment. But the step's `if:` already gates
+          # on SVE, so *arriving here* without it is not "nothing to do" - it means the two ways of
+          # reading that output disagree, which they did once (`if:` ignores case, the shell does not)
+          # and it made this step install qemu, print a warning and go green without running a single
+          # test. A contradiction between the gate and the guard is a broken control, not a skip.
+          case "${{ steps.caps.outputs.sve }}" in
+            [Tt][Rr][Uu][Ee]) ;;
+            *) echo "::error title=forced fallback cannot run::scheduled although caps reported sve='${{ steps.caps.outputs.sve }}', so hiding SVE would prove nothing"; exit 1 ;;
+          esac
 
           echo "=== probe: what the guest process actually sees ==="
           cat > "$RUNNER_TEMP/hwcap.rs" <<'RS'
