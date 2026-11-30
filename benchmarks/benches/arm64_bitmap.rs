@@ -184,7 +184,11 @@ fn ragged(c: &mut Criterion) {
     }
 
     const START_KEY: u32 = 10;
-    for middle in [1u32, 37, 63, 64, 65, 100, 1012] {
+    // 511 and 972 are the ~50% and ~95% bands of a container's middle words. They are here because
+    // the flattering rows (1012 is 99%) are not evidence about the rest of the range: a kernel that
+    // only wins when the middle is nearly the whole container has not won anything a real workload
+    // would notice.
+    for middle in [1u32, 37, 63, 64, 65, 100, 511, 972, 1012] {
         let end_key = START_KEY + middle + 1;
         assert!(end_key < CONTAINER_LEN / 64, "middle {middle} would cross the container");
         let start = START_KEY * 64 + 3;

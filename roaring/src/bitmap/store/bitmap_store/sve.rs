@@ -55,12 +55,15 @@
 //!
 //! # Register liveness, and why every kernel is `#[inline(never)]`
 //!
-//! A block below writes `z0`-`z8`, `p0`-`p2` and scratch `x9`-`x11`. The `x` registers are declared
-//! (`lateout`); the Z and P registers **cannot be**, because on stable a Z or P register is not a
-//! nameable `asm!` operand at all. An undeclared kill is not a compile error - it is a corrupt value
-//! somewhere downstream, which is the worst class of bug inline asm offers (the sibling `kernels-sve`
-//! work hit exactly this: a wild pointer in `and_sve2::<VecWriter>` with a green test suite, because
-//! LLVM had kept its own live predicate in a register the asm ate).
+//! A block below writes `z0`-`z8`, `p0`-`p2`, scratch `x9`-`x13` and NZCV. The `x` registers are
+//! declared (`lateout`); the Z and P registers **cannot be**, because on stable a Z or P register is
+//! not a nameable `asm!` operand at all. An undeclared kill is not a compile error - it is a corrupt
+//! value somewhere downstream, which is the worst class of bug inline asm offers (the sibling
+//! `kernels-sve` work hit exactly this: a wild pointer in `and_sve2::<VecWriter>` with a green test
+//! suite, because LLVM had kept its own live predicate in a register the asm ate). NZCV is written by
+//! the block loop's `cmp`/`b.lo`, so none of these blocks claims `preserves_flags`; across the call
+//! boundary the flags are caller-saved scratch anyway, so nothing outside a kernel can be holding a
+//! value in them.
 //!
 //! So `#[inline(never)]` on every kernel is load-bearing, not a hint. Each kernel stays a real call,
 //! which means the only values that could be live across an `asm!` block are values live across a
@@ -193,14 +196,45 @@ macro_rules! scan_one {
         unsafe {
             asm!(
                 "ptrue p0.d",
-                "cntp x9, p0, p0.d",  // lanes per vector, asked of the hardware
-                "lsl x10, x9, #3",    // bytes per vector, from the same source
+                "ptrue p1.d",           // all lanes, for the block path's `$body` predicates
+                "cntp x9, p0, p0.d",    // lanes per vector, asked of the hardware
+                "lsl x10, x9, #3",      // bytes per vector, from the same source
+                "lsl x12, x9, #2",      // words in a 4-vector block
                 "mov z4.d, #0",
                 "mov z5.d, #0",
                 "mov z6.d, #0",
                 "mov z7.d, #0",
-                "mov x11, xzr",       // words consumed
+                "mov x11, xzr",         // words consumed
+                // Block path: the bound is an integer compare, so every vector here is a full
+                // `p0`-predicated vector and the loop pays one branch per four vectors instead of
+                // two per vector. The pointer is bumped after each vector, never by post-index: the
+                // post-indexed `LD1D` form parses on its own (tmp/probe5.rs, tmp/probe6.rs) yet the
+                // integrated assembler rejects it inside a kernel block, and an immediate offset
+                // cannot express a vector stride past three vectors at VL=128 (`[-8, 7]`, scaled).
                 "1:",
+                "sub x13, x8, x11",
+                "cmp x13, x12",
+                "b.lo 3f",
+                "ld1d z0.d, p0/z, [x1]",
+                $($body,)*
+                "add z4.d, p0/m, z4.d, z0.d",
+                "add x1, x1, x10",
+                "ld1d z0.d, p0/z, [x1]",
+                $($body,)*
+                "add z5.d, p0/m, z5.d, z0.d",
+                "add x1, x1, x10",
+                "ld1d z0.d, p0/z, [x1]",
+                $($body,)*
+                "add z6.d, p0/m, z6.d, z0.d",
+                "add x1, x1, x10",
+                "ld1d z0.d, p0/z, [x1]",
+                $($body,)*
+                "add z7.d, p0/m, z7.d, z0.d",
+                "add x1, x1, x10",
+                "add x11, x11, x12",
+                "b 1b",
+                // Tail: at most three whole vectors and one partial, each certified on its own.
+                "3:",
                 "whilelt p1.d, x11, x8",
                 "b.none 2f",
                 "ld1d z0.d, p1/z, [x1]",
@@ -229,7 +263,7 @@ macro_rules! scan_one {
                 "add z7.d, p1/m, z7.d, z0.d",
                 "add x1, x1, x10",
                 "add x11, x11, x9",
-                "b 1b",
+                "b 3b",
                 "2:",
                 "add z4.d, p0/m, z4.d, z5.d",
                 "add z6.d, p0/m, z6.d, z7.d",
@@ -242,7 +276,9 @@ macro_rules! scan_one {
                 lateout("x9") _,
                 lateout("x10") _,
                 lateout("x11") _,
-                options(nostack, preserves_flags),
+                lateout("x12") _,
+                lateout("x13") _,
+                options(nostack),
             );
         }
         out
@@ -258,14 +294,50 @@ macro_rules! scan_two {
         unsafe {
             asm!(
                 "ptrue p0.d",
+                "ptrue p1.d",
                 "cntp x9, p0, p0.d",
                 "lsl x10, x9, #3",
+                "lsl x12, x9, #2",
                 "mov z4.d, #0",
                 "mov z5.d, #0",
                 "mov z6.d, #0",
                 "mov z7.d, #0",
                 "mov x11, xzr",
+                // Block path, bounded by an integer compare rather than a predicate; see `scan_one!`
+                // for why that distinction is the one that matters for the stores. Pointers are
+                // bumped after each vector, not post-indexed, because `$body` writes through `x1`
+                // and needs the base still pointing at the vector it just read.
                 "1:",
+                "sub x13, x8, x11",
+                "cmp x13, x12",
+                "b.lo 3f",
+                "ld1d z0.d, p0/z, [x1]",
+                "ld1d z1.d, p0/z, [x2]",
+                $($body,)*
+                "add z4.d, p0/m, z4.d, z0.d",
+                "add x1, x1, x10",
+                "add x2, x2, x10",
+                "ld1d z0.d, p0/z, [x1]",
+                "ld1d z1.d, p0/z, [x2]",
+                $($body,)*
+                "add z5.d, p0/m, z5.d, z0.d",
+                "add x1, x1, x10",
+                "add x2, x2, x10",
+                "ld1d z0.d, p0/z, [x1]",
+                "ld1d z1.d, p0/z, [x2]",
+                $($body,)*
+                "add z6.d, p0/m, z6.d, z0.d",
+                "add x1, x1, x10",
+                "add x2, x2, x10",
+                "ld1d z0.d, p0/z, [x1]",
+                "ld1d z1.d, p0/z, [x2]",
+                $($body,)*
+                "add z7.d, p0/m, z7.d, z0.d",
+                "add x1, x1, x10",
+                "add x2, x2, x10",
+                "add x11, x11, x12",
+                "b 1b",
+                "3:",
                 "whilelt p1.d, x11, x8",
                 "b.none 2f",
                 "ld1d z0.d, p1/z, [x1]",
@@ -302,7 +374,7 @@ macro_rules! scan_two {
                 "add x1, x1, x10",
                 "add x2, x2, x10",
                 "add x11, x11, x9",
-                "b 1b",
+                "b 3b",
                 "2:",
                 "add z4.d, p0/m, z4.d, z5.d",
                 "add z6.d, p0/m, z6.d, z7.d",
@@ -316,7 +388,9 @@ macro_rules! scan_two {
                 lateout("x9") _,
                 lateout("x10") _,
                 lateout("x11") _,
-                options(nostack, preserves_flags),
+                lateout("x12") _,
+                lateout("x13") _,
+                options(nostack),
             );
         }
         out
@@ -411,15 +485,45 @@ pub(crate) unsafe fn count_and_fill(words: &mut [u64], value: u64) -> u64 {
     unsafe {
         asm!(
             "ptrue p0.d",
+            "ptrue p1.d",
             "cntp x9, p0, p0.d",
             "lsl x10, x9, #3",
+            "lsl x12, x9, #2",
             "dup z8.d, x4", // the value to write, broadcast once
             "mov z4.d, #0",
             "mov z5.d, #0",
             "mov z6.d, #0",
             "mov z7.d, #0",
             "mov x11, xzr",
+            // Block path. `st1d` on `p0` is bounded by the `cmp`/`b.lo` below it, not by a predicate
+            // borrowed from a load, which is the separate bounds check the store needs.
             "1:",
+            "sub x13, x8, x11",
+            "cmp x13, x12",
+            "b.lo 3f",
+            "ld1d z0.d, p0/z, [x1]",
+            "cnt z0.d, p0/m, z0.d",
+            "add z4.d, p0/m, z4.d, z0.d",
+            "st1d z8.d, p0, [x1]",
+            "add x1, x1, x10",
+            "ld1d z0.d, p0/z, [x1]",
+            "cnt z0.d, p0/m, z0.d",
+            "add z5.d, p0/m, z5.d, z0.d",
+            "st1d z8.d, p0, [x1]",
+            "add x1, x1, x10",
+            "ld1d z0.d, p0/z, [x1]",
+            "cnt z0.d, p0/m, z0.d",
+            "add z6.d, p0/m, z6.d, z0.d",
+            "st1d z8.d, p0, [x1]",
+            "add x1, x1, x10",
+            "ld1d z0.d, p0/z, [x1]",
+            "cnt z0.d, p0/m, z0.d",
+            "add z7.d, p0/m, z7.d, z0.d",
+            "st1d z8.d, p0, [x1]",
+            "add x1, x1, x10",
+            "add x11, x11, x12",
+            "b 1b",
+            "3:",
             "whilelt p1.d, x11, x8",
             "b.none 2f",
             "ld1d z0.d, p1/z, [x1]",
@@ -452,7 +556,7 @@ pub(crate) unsafe fn count_and_fill(words: &mut [u64], value: u64) -> u64 {
             "st1d z8.d, p1, [x1]",
             "add x1, x1, x10",
             "add x11, x11, x9",
-            "b 1b",
+            "b 3b",
             "2:",
             "add z4.d, p0/m, z4.d, z5.d",
             "add z6.d, p0/m, z6.d, z7.d",
@@ -466,7 +570,9 @@ pub(crate) unsafe fn count_and_fill(words: &mut [u64], value: u64) -> u64 {
             lateout("x9") _,
             lateout("x10") _,
             lateout("x11") _,
-            options(nostack, preserves_flags),
+            lateout("x12") _,
+            lateout("x13") _,
+            options(nostack),
         );
     }
     out
@@ -642,6 +748,61 @@ mod tests {
                 );
                 assert!(dst.iter().all(|w| *w == value), "fill {len} {value:#x}");
             }
+        }
+    }
+
+    /// Every kernel writes exactly the slice it was handed - no word before it, none after.
+    ///
+    /// This is the regression that the block loops make dangerous and a container makes invisible: a
+    /// store predicate wider than its load never faults when the slice is a whole 8 KiB container
+    /// (`Box<[u64; 1024]>` has slack in the allocation), it corrupts whatever the allocator put next
+    /// to it. So the kernels here run on a window cut out of a larger buffer, with sentinels on both
+    /// sides, at every length the run-time vector length generates. The defect this exists for wrote
+    /// up to seven vectors past the end and was caught, before any number was measured, by exactly
+    /// this shape of test.
+    #[test]
+    fn kernels_never_write_outside_the_slice_they_were_given() {
+        if !have_sve2() {
+            return;
+        }
+        // Wider than the worst overrun this module has ever produced: seven vectors at VL=512 is
+        // 448 bytes = 56 words, and the padding is words, so 80 covers every VL the hardware has.
+        const PAD: usize = 80;
+        for len in lengths() {
+            let mut buf: Vec<u64> = (0..(PAD + len + PAD))
+                .map(|i| (i as u64).wrapping_mul(0x0100_0000_0000_01b3))
+                .collect();
+            let head: Vec<u64> = buf[..PAD].to_vec();
+            let tail: Vec<u64> = buf[PAD + len..].to_vec();
+            let orig: Vec<u64> = buf[PAD..PAD + len].to_vec();
+            let src = words(len, 0xdead_beef_0bad_c0de);
+            // What the fused kernel has to report: the popcount of `orig | src`, counted once.
+            let union_count: u64 =
+                orig.iter().zip(&src).map(|(a, b)| u64::from((a | b).count_ones())).sum();
+            {
+                let window = &mut buf[PAD..PAD + len];
+                // The fused kernels are the write-hazardous ones: they store every word they read.
+                assert_eq!(
+                    unsafe { or_popcount_assign(window, &src) },
+                    union_count,
+                    "or_assign len {len}"
+                );
+                assert_eq!(
+                    unsafe { count_and_fill(window, u64::MAX) },
+                    union_count,
+                    "count_and_fill len {len}"
+                );
+                assert!(window.iter().all(|w| *w == u64::MAX), "fill len {len}");
+                // And the read-only pair, to cover the kernels that must not write at all.
+                let _ = unsafe { and_popcount_sum(window, &src) };
+                let _ = unsafe { is_disjoint_words(window, &src) };
+            }
+            assert_eq!(&buf[..PAD], &head[..], "head clobbered at len {len}");
+            assert_eq!(
+                &buf[PAD + len..],
+                &tail[..],
+                "tail clobbered at len {len}: a store outran its slice"
+            );
         }
     }
 

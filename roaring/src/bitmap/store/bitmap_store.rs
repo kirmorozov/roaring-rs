@@ -91,20 +91,56 @@ fn op_popcount_assign(
     len
 }
 
-/// Set every word of `words` to `value`, returning how many bits were set before.
+/// Set every word of `words` to `value`, returning how many bits were set before, **counting and
+/// assigning in the same walk**.
 ///
-/// `insert_range`/`remove_range` want both effects; doing them separately reads the container twice
-/// for the same answer, which is what `remove_range`'s own comment has been waiting on.
+/// This is `insert_range`'s middle words. The fallback is `main`'s loop - `existed +=
+/// bits[i].count_ones(); bits[i] = u64::MAX` - written as `iter_mut`, which is the same two statements
+/// per word in the same order, because that loop is already one fused pass. So this kernel has to
+/// beat a fused loop rather than a two-pass one, and the campaign's `insert_range` rows came back
+/// flat, which is the honest answer to it. R1: on x86 and on non-SVE `aarch64` this is the same
+/// iterator upstream runs, in the same order, doing the same two writes.
 #[inline]
-fn count_and_fill(words: &mut [u64], value: u64) -> u64 {
+fn count_and_assign_fused(words: &mut [u64], value: u64) -> u64 {
     #[cfg(target_arch = "aarch64")]
     if sve::have_sve2() {
-        // SAFETY: SVE2 availability was just checked; `words` is a valid slice by construction.
+        // SAFETY: SVE2 availability was just checked; `words` is a valid mutable slice by construction.
         return unsafe { sve::count_and_fill(words, value) };
     }
-    let count = popcount_sum(words);
-    words.fill(value);
-    count
+    let mut counted = 0u64;
+    for word in words.iter_mut() {
+        counted += u64::from(word.count_ones());
+        *word = value;
+    }
+    counted
+}
+
+/// Count the set bits in `words`, then zero them - **in two walks, exactly as upstream does**.
+///
+/// This is `remove_range`'s middle words. The split is upstream's own choice, argued in the comment
+/// this seam keeps at its call site ("we opt to perform reasonably on most cpus by zeroing
+/// separately"), and the fallback keeps it verbatim: fusing the two walks is a genuine win and it is
+/// a different change, on a different PR, with its own table. If this fallback ever fuses, the
+/// `nosve` leg stops being a control and `patch - nosve` stops measuring the asm.
+#[inline]
+fn count_and_zero_split(words: &mut [u64]) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    if sve::have_sve2() {
+        // SAFETY: SVE2 availability was just checked; `words` is a valid mutable slice by construction.
+        return unsafe { sve::count_and_fill(words, 0) };
+    }
+    let mut counted = 0u64;
+    for word in words.iter() {
+        counted += u64::from(word.count_ones());
+        // When popcnt is available zeroing in this loop is faster,
+        // but we opt to perform reasonably on most cpus by zeroing after.
+        // By doing that the compiler uses simd to count ones.
+    }
+    // do zeroing outside the loop
+    for word in words.iter_mut() {
+        *word = 0;
+    }
+    counted
 }
 
 /// Whether the two word slices share no set bit.
@@ -263,10 +299,10 @@ impl BitmapStore {
 
         self.bits[start_key] |= mask;
 
-        // Set the full blocks, tracking the number of set bits. One pass where SVE2 is available;
-        // the fallback counts and then fills, as it always did.
+        // Set the full blocks, tracking the number of set bits. `main`'s fused loop, or the SVE
+        // kernel's single pass when the CPU has it.
         let middle = &mut self.bits[start_key + 1..end_key];
-        existed += count_and_fill(middle, u64::MAX);
+        existed += count_and_assign_fused(middle, u64::MAX);
 
         // Set the end bits in the last chunk (MSB -> end_bit)
         let mask = if end_bit == 63 { u64::MAX } else { (1 << (end_bit + 1)) - 1 };
@@ -333,12 +369,11 @@ impl BitmapStore {
         // start key bits
         removed += u64::from((self.bits[start_key] & (u64::MAX << start_bit)).count_ones());
         self.bits[start_key] &= !(u64::MAX << start_bit);
-        // counts bits in between
+        // counts bits in between, and zeroes them. The split between counting and zeroing is
+        // upstream's (see `count_and_zero_split`), and the fallback keeps it: what the SVE kernel
+        // does differently is count and store in one pass.
         let middle = &mut self.bits[start_key + 1..end_key];
-        // When popcnt is available zeroing in the counting loop is faster, but we opt to
-        // perform reasonably on most cpus by zeroing separately. The SVE2 kernel is the case
-        // that comment was waiting for: it zeroes while it counts.
-        removed += count_and_fill(middle, 0);
+        removed += count_and_zero_split(middle);
         // end key bits
         removed += u64::from((self.bits[end_key] & (u64::MAX >> (63 - end_bit))).count_ones());
         self.bits[end_key] &= !(u64::MAX >> (63 - end_bit));
