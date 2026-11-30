@@ -41,27 +41,32 @@ Consequences, written as rules because they decide whether a kernel ships:
 
 - **One runtime gate: `sve2`.** `std::arch::is_aarch64_feature_detected!("sve2")` behind a
   `LazyLock`, or `cfg!(target_feature = "sve2")` under `no_std`. There is no separate SVE-1 tier and
-  no `AT_HWCAP` bit-parsing. See section 3 for why not libc `getauxval`.
+  no `AT_HWCAP` bit-parsing. Section 3 covers why not libc `getauxval`.
 - **Every kernel needs a NEON or scalar fallback**, so a machine without SVE2 keeps working. The
   fallback's bar is *correct*, not fast: it must never `SIGILL`. It gets no optimisation effort, and
   a NEON-vs-SVE comparison is not a decision gate for anything — `native` is (section 2).
 - **SVE2 code must be vector-length agnostic.** Loop geometry comes from the hardware at run time —
   `cntp` against an all-true predicate, with `whilelt`-formed tails — never from a literal width and
-  never from `rdvl #0` (see the trap below). Staying VL-agnostic costs nothing at VL=128 and is what
-  keeps the same source correct on a VL=256 part. Caring about VL=128 licenses *tuning* for it, not
-  hardcoding it.
+  never from `rdvl #0` (see the trap below). This is a coding discipline, not a promise about other
+  machines: it costs nothing at VL=128, and hardcoding a width is precisely what hung the first kernel
+  written here. Caring about VL=128 licenses *tuning* for it, not hardcoding it. No VL=256 machine is
+  an optimisation target, and nothing here has been run at VL=256.
 - **At VL=128 an SVE vector is exactly as wide as a NEON vector, so width is never an argument for a
   kernel.** The win has to come from somewhere else: `whilelt` tails with no scalar remainder;
-  SVE2-only instructions (`MATCH`, `CNT`, `COMPACT`, `LDFF1*`, `UADDV`, predicate-as-counter
-  `INCP`/`DECP`); 32 vector registers, which makes multi-vector unrolling free; and per-lane
-  predication instead of mask/blend/or. A kernel that cannot name which of those it is using should
-  not be written — LLVM already gets the rest.
-- Correctness on SVE2 is covered by two independent SVE2 machines: our Spark, and the aarch64 CI job
-  added by this project, whose GitHub runner reports `sve sve2 svei8mm svebf16 i8mm bf16` — a
-  **Neoverse-N2 at VL=128**, i.e. the same ISA tier and vector length as the targets but a different
-  microarchitecture. Runner hardware is GitHub's to choose, so the fallback rule above holds
-  regardless of what CI happens to run on. That job is correctness coverage only; CI timings are never
-  numbers (section 4).
+  SVE2-only instructions (`MATCH`, `CNT`, `COMPACT` — word and doubleword element sizes only, it is
+  rejected for `.b`/`.h` — `LDFF1*`, `UADDV`, predicate-as-counter `INCP`/`DECP`); 32 vector
+  registers, which makes multi-vector unrolling free; and per-lane predication instead of
+  mask/blend/or. A kernel that cannot name which of those it is using should not be written — LLVM
+  already gets the rest.
+- **SVE2 correctness is covered by two independent SVE2 machines**: our Spark, and the aarch64 CI job
+  added by this project, whose GitHub runner is a **Neoverse-N2, CPU part `0xd49`, at VL=128**
+  (`PR_SVE_GET_VL` = 16 bytes) reporting `sve sve2 svei8mm svebf16 i8mm bf16` — the same ISA tier and
+  vector length as the targets, on a different microarchitecture. Two caveats on that, both from the
+  same log read. `svepmull` is **absent** on the runner while the Spark has it, so a kernel that
+  reaches for `svepmull` is not covered by CI and must not be the path a test happens to exercise.
+  And the runner pool is GitHub's to change, not ours: **"must pass with no SVE at all" stays a design
+  rule** even though today's runner has SVE2 — that is why the fallback bullet above is a rule and not
+  a formality. That job is correctness coverage only; CI timings are never numbers (section 4).
 
 **Why hand-write SVE at all.** The SIMD layer this crate uses, `fearless_simd`, has no SVE backend,
 and it does no runtime detection on non-x86 — its NEON compress goes through a swizzle table. That is
@@ -118,6 +123,20 @@ it assembles and its value is checked.
 The governing rule, from the person who lost the most time here: **an instruction that assembles is
 not an instruction whose value you have checked.**
 
+Every spelling this project has touched falls into one of three buckets, and the second bucket is
+where the hours go:
+
+| bucket | meaning | examples |
+|---|---|---|
+| **assembles** | usable as written | `cnt z0.d, p0/m, z0.d`, `cntp`, `uaddv`, `match`/`nmatch` on `.b`/`.h`, `ldff1d`, `whilelt`, `incp`/`decp`, `ptest` |
+| **assembles, but does not mean what it looks like** | the danger zone: it passes the assembler, passes review, and is wrong at run time | predicated `st1h` does not compact; `rdvl <Xd>, #<imm>` multiplies; `CNT*.T <Xd>, #<imm>` is a predicate-constrained count |
+| **rejected** | will not assemble in LLVM, `as`, or both | `addv`, `uaddlv`, `pmov`, `smov`, `COMPACT` for `.b`/`.h`, and the predicate-domain forms of `pfalse`/`orr`/`not` |
+
+The middle row is the one to internalise: `addv` failing loudly is a five-minute annoyance, `st1h`
+succeeding quietly is the afternoon. When you pick an instruction, check which row it is in before you
+build on it, and never promote something from the middle row to the first on the strength of it
+assembling.
+
 ### Intrinsics and the named `z`/`p` register types are unstable
 
 `core::arch::aarch64`'s SVE intrinsics and the named SVE register types (`z0`, `p0`) are unstable
@@ -126,7 +145,8 @@ operand.** Do not make the crate depend on nightly to get around this.
 
 The consequence shapes every kernel: each one is **a single self-contained `asm!` block that contains
 its own loop**, with only GPR and memory operands crossing the boundary — data in through `ld1d`-style
-loads inside the block, results out through `st1h`/`st1d` inside the block or through `uaddv` + `fmov`
+loads inside the block, results out through a predicated store inside the block (`st1h`/`st1d`; see the
+store caveat below before reading that as a compress) or through `uaddv` + `fmov`
 to a GPR. No Z or P value may be live across a block boundary. Two corollaries: AArch64 `asm!` has
 **no clobber list**, so keep the vector footprint small (`z0`–`z3`, `p0`–`p1`) and declare every
 scratch GPR (`lateout("x9") _` and friends); and call these kernels only from code that holds
@@ -208,9 +228,9 @@ Worth knowing why `.h` is the useful one: **`MATCH` is 128-bit segment based** �
 `Zn` is compared only against the `Zm` lanes in its own 128-bit segment. For `.h` at VL=128 that is
 exactly the 8 lanes of one vector, which is what makes
 `match p0.h, p1/z, z0.h, z1.h` the honest equivalent of x86 `PCMPISTRM` for a `matrix_cmp_u16`-style
-membership test (arm64 has no `PCMPISTRM`), and it is why the same code stays correct at VL=256
-without extra masking. Correctness at VL=256 is `TODO(verify)` — the Spark's cores are fixed at
-VL=128 and `PR_SVE_SET_VL` clamps, so VL=256 coverage has to come from a VL=256 machine.
+membership test (arm64 has no `PCMPISTRM`). The segment rule is also why that code needs no extra
+masking at a wider vector length — but no VL=256 machine is a target here and none has been run, so
+treat VL=256 behaviour as unverified rather than as covered.
 
 ### Predicates carry an element width, and LLVM checks it
 
@@ -225,6 +245,11 @@ Braces-free load spellings are distinct instructions, not variants: `ld1h z0.h, 
 *contiguous* load (inactive lanes come out zero) while `ld1rh z0.h, p1/z, [x1]` is load-and-**broadcast**.
 The `ld1r*` family is therefore the gather side, not a load.
 
+Stores carry the same class of trap, and one in particular bites here: **`st1h` is in the
+"assembles, but does not mean what it looks like" row — it does not compact.** A predicated store is
+not a compress-store for free, so any design that expects a masked vector to land dense in memory has
+to prove that behaviour against the scalar reference rather than assume it from the mnemonic.
+
 ### Braces in `asm!` templates
 
 Double braces only where they are literal template text. Register lists that the assembler needs
@@ -238,12 +263,19 @@ static SVE2: LazyLock<bool> = LazyLock::new(|| std::arch::is_aarch64_feature_det
 ```
 
 This works on stable and is cheap. Under `no_std`, fall back to the compile-time promise
-`cfg!(target_feature = "sve2")`. **Do not add a libc dependency to read `getauxval`.**
-`is_aarch64_feature_detected!` accepts only a fixed list of strings: `sve2` works, and `sve` and
-`neon` are not among the accepted names — which is fine, since `sve2` is the only gate this project
-has. `#[target_feature(enable = "sve2")]` + `asm!` code must be reachable *only* through that check,
-never executed on a CPU that lacks the feature, and the whole thing `#[cfg(target_arch = "aarch64")]`
-gated.
+`cfg!(target_feature = "sve2")`. **Do not add a libc dependency to read `getauxval`** — the runtime
+gate is this macro and nothing else. `#[target_feature(enable = "sve2")]` + `asm!` code must be
+reachable *only* through that check, never executed on a CPU that lacks the feature, and the whole
+thing `#[cfg(target_arch = "aarch64")]` gated.
+
+**Which feature keys may be used — "compiles today" is not "may be relied upon".** A probe on rustc
+1.99.1 for `aarch64-unknown-linux-musl` found four keys compile: `neon`, `sve`, `sve2` and `i8mm`.
+That is an observation about one compiler version, not a permission. The rule is: **code may depend
+on `sve2` only.** It is the only key the target platforms need, and CI's 1.90.0 leg — our MSRV —
+builds only that one. An earlier note in this project claimed `sve` and `neon` were rejected keys;
+that was wrong. The compile error behind it came from a `no_std` context, where `std::arch` does not
+exist at all, not from a gated feature name — so a failure to compile `is_aarch64_feature_detected!`
+is the first thing to attribute, before anyone concludes a key is unavailable.
 
 ## 4. How to measure, honestly
 
@@ -323,12 +355,24 @@ The numbers still owed, so that nobody mistakes them for settled facts:
 
 - `TODO(measure)` the `+sve2` column of this table (only `generic` and `native` have been run).
 - `TODO(measure)` the container-scale micro-bench baseline that kernel decisions are supposed to come
-  from — it does not exist yet, which is exactly what the first rule above is pointing at.
+  from — it does not exist yet, which is exactly what the first rule above is pointing at. It is
+  assigned as the kernels work's first task, a new `benchmarks/benches/container_scale.rs` with its own
+  `[[bench]]` entry; do not add a competing one.
 - `TODO(measure)` a reproduction of this table twice, per the repeatability rule above.
 - `TODO(measure)` each candidate improvement: `MATCH`-based membership replacing the
-  rotate/compare/or form of `matrix_cmp_u16`; predicated `st1h` compress-store replacing the
-  swizzle-table NEON compress; vectorised popcount for bitmap cardinality/rank/select; unrolled and
-  LLVM-friendly bitmap and/or/xor/and-not; SIMD array search replacing scalar `partition_point`.
+  rotate/compare/or form of `matrix_cmp_u16`; a predicated-store compress for the array containers
+  replacing the swizzle-table NEON compress (see the `st1h` caveat in section 3 before building on
+  it); vectorised popcount for bitmap cardinality/rank/select; unrolled and LLVM-friendly bitmap
+  and/or/xor/and-not; SIMD array search replacing scalar `partition_point`.
 - `TODO(measure)` on Graviton4/5 — same ISA tier and vector length, so the wins are *expected* to
   transfer if they are instruction-bound, but nothing has been measured there.
-- `TODO(verify)` VL=256 correctness of the `MATCH`-based kernels.
+
+`TODO(verify)`, not owed work: the `MATCH`-based kernels have never been run at VL=256. No VL=256
+machine is a target and the Spark cannot be made one (`PR_SVE_SET_VL` clamps), so this is not a gate —
+it is the first thing to check if a wider-VL part ever turns up.
+
+**Who fills these in.** A `TODO(measure)` is filled by the worker who owns that kernel, from a rig run,
+with the load line the rig printed attached — never by whoever is editing the document next. A number
+without its `load=` line is not a number. The first item to land is the container-scale micro-bench
+baseline the first rule above depends on; until it exists, every kernel decision is being taken
+without its measurement.

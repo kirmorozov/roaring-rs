@@ -75,3 +75,21 @@ enabled, the best available SIMD instruction set is detected at runtime on x86 a
 by the target features enabled at compile time (e.g. with `-C target-cpu=native`).
 
 [fearless_simd]: https://docs.rs/fearless_simd
+
+### Arm64 / SVE2
+
+The arm64 machines this work targets are SVE2 parts with a 128-bit vector length: the NVIDIA DGX Spark
+and AWS Graviton4 / Graviton5. `fearless_simd` has no SVE backend, so where an SVE2 kernel exists for
+an operation it is hand-written and selected at runtime by `std::arch::is_aarch64_feature_detected!("sve2")`.
+When that check fails — a Graviton2, or any CPU without SVE2 — the portable NEON and scalar paths run
+instead, so nothing here requires SVE. Under `no_std`, where runtime detection is not available, the
+path is fixed at compile time by the enabled target features.
+
+[docs/ARM64.md](./docs/ARM64.md) covers the hardware, the build variants, the SVE-in-stable-Rust traps
+and how measurements are taken. It also labels every number with its provenance: *measured on* the DGX
+Spark (Cortex-X925, SVE2 at VL=128) versus *expected on* Graviton4/5, which are the same ISA tier and
+vector length but have not been measured here. Correctness on SVE2 is covered on the Spark and,
+independently, by CI on a Neoverse-N2 runner (also SVE2 at VL=128). Note what that does *not* cover: no
+CI job currently runs on an arm64 CPU without SVE, so "the portable path must work everywhere" is a
+design rule held by review and by tests that compare each kernel against its scalar reference at every
+length — not something a runner checks for you.
