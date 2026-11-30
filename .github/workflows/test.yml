@@ -346,20 +346,36 @@ jobs:
       # path*. A Graviton2-class box, or the pool changing under us, is the case that SIGILLs in
       # front of a user, and until this step the only thing holding that path up was review.
       #
-      # QEMU user mode gives it to us by lying about the CPU. What was measured before writing this
-      # step (qemu 7.2.22, cross-compiled suite, x86_64 host):
-      #   -cpu max          AT_HWCAP=0xecfffffb (SVE bit 22 set)   VL=64 bytes   macro sve2=true
-      #   -cpu max,sve=off  AT_HWCAP=0xecbffffb (SVE bit 22 clear)              macro sve2=false
-      # and the whole `-p roaring --release` suite - 37 binaries, 599 tests - passed with zero
-      # failures under both. So `-cpu` really does reach the process's view of the CPU and the
-      # runtime detection follows it; NEON stays available, which is the fallback's own premise.
+      # QEMU user mode is supposed to give it to us by lying about the CPU, and the first run of
+      # this step taught the hard way that the lie must be verified on the box that emits it. Two
+      # measurements, both from logs, neither from documentation:
+      #   host (the project's x86_64 dev box, qemu 7.2.22, 2026-11-30): `-cpu max,sve=off` gives
+      #     AT_HWCAP=0xecbffffb (SVE bit clear), AT_HWCAP2=0x76181 (SVE2 bit clear),
+      #     PR_SVE_GET_VL=-EINVAL, macro sve2=false - and the whole `-p roaring --release` suite,
+      #     37 binaries / 599 tests, passed under it with zero failures. Host evidence, labelled:
+      #     it is not what a runner does, and the next line is the proof that the difference is
+      #     not academic.
+      #   runner (GitHub's arm64 pool, qemu 8.2.2, run 46404353321 job 141798693090): the same
+      #     spec clears the AT_HWCAP bit, returns -EINVAL from PR_SVE_GET_VL and makes the runtime
+      #     macro false, but AT_HWCAP2=0x180000477fff still advertises SVE2. The step's guard
+      #     refused to run the suite on that, and the refusal was correct: a `getauxval` dispatch
+      #     reading bit 1 of that AT_HWCAP2 would believe an SVE the kernel then refuses to
+      #     enable, which is the SIGILL this leg exists to prevent.
       #
-      # What is NOT true, and was assumed before it was checked: `sve2=off`, `vl=256`, `sve-max-vl`
-      # and `sve-vlen` are not qemu properties and are rejected outright. Only `sve=` exists. That
-      # is why nothing here claims a vector length in its name: the `-cpu max` probe below prints
-      # whatever width the emulator actually reports (64 bytes on 7.2) rather than a number someone
-      # put in a flag. A step called "VL=256" that silently ran at 16 would be the same lie as a
-      # filter that matched no test, just told by the title instead of the output.
+      # So no mechanism is trusted here, not even the one proven on the host. The step asks this
+      # qemu what it offers (`-cpu help`, and the max CPU's properties by handing it a deliberately
+      # bogus one), probes every candidate with the guest's own answer, prints guard A's verdict and
+      # the qemu version beside each, and runs the suite only under the first candidate the guard
+      # itself accepts. If no candidate passes, the step fails with the whole matrix in its log -
+      # the honest negative, printed rather than skipped.
+      #
+      # What is NOT true on any qemu measured so far: `sve2=off`, `vl=256`, `sve-max-vl` and
+      # `sve-vlen` are not qemu properties on 7.2 and are rejected outright. Whether 8.2 grew any
+      # of them is something the candidate matrix settles on the runner every time, which is also
+      # why nothing here claims a vector length in its name: the `-cpu max` probe below prints
+      # whatever width the emulator actually reports (64 bytes on both qemus so far) rather than a
+      # number someone put in a flag. A step called "VL=256" that silently ran at 16 would be the
+      # same lie as a filter that matched no test, just told by the title instead of the output.
       #
       # Scope, stated so nobody reads more into it: the default-feature release suite, on stable, at
       # the job's default `-C target-cpu=generic` flags. The `+sve2` leg above rebuilds these targets,
@@ -439,21 +455,81 @@ jobs:
           rustc "${flags[@]}" --edition 2021 -o "$RUNNER_TEMP/hwcap" "$RUNNER_TEMP/hwcap.rs"
           echo "-- natively, no emulation (the control for the control):"
           "$RUNNER_TEMP/hwcap"
-          echo "-- under qemu -cpu max (what width does the emulator report?):"
-          "$qemu" -cpu max "$RUNNER_TEMP/hwcap"
-          echo "-- under qemu -cpu max,sve=off (the case this step exists for):"
-          off_out="$("$qemu" -cpu max,sve=off "$RUNNER_TEMP/hwcap" | tee /dev/stderr)"
 
-          # Anti-theatre: if the emulator did not actually hide SVE, every "pass" below is a pass on
-          # the SVE path and the step is a lie. Fail loudly rather than report coverage that is not there.
-          # The patterns name the fields the probe prints, so they are checked against the format above
-          # rather than against a guess: matching "sve=0" would never match "sve_bit=0", and a guard that
-          # cannot match fires on every run, which is how a check gets deleted instead of fixed.
-          if ! echo "$off_out" | grep -q 'sve_bit=0' || ! echo "$off_out" | grep -q 'sve2_bit=0' \
-             || ! echo "$off_out" | grep -q 'macro: sve2=false'; then
-            echo "::error title=forced fallback proves nothing::qemu -cpu max,sve=off still reports SVE to the guest; the suite below would be testing the SVE path"
+          echo "=== runner queries: ask the emulator what it is, do not assume ==="
+          # Twice now, properties that existed in documentation and on another host's qemu did not
+          # exist on this one (the `sve2=`/`vl=` spellings, and `sve=off` hiding AT_HWCAP2 cleanly
+          # on 7.2 but not on 8.2). So the enumeration below is printed verbatim every run, and the
+          # mechanism at the bottom is chosen from it, not from a man page.
+          "$qemu" -cpu help 2>&1 || echo "(qemu -cpu help failed)"
+          echo "--- max-CPU properties, asked by handing qemu a deliberately bogus one ---"
+          # Some qemu versions answer an unknown property by listing the real ones. Whether 8.2.2
+          # does is one of the questions; whatever it prints goes in the log either way.
+          "$qemu" -cpu max,__probe_enumerate__=1 "$RUNNER_TEMP/hwcap" 2>&1 | head -80 || true
+
+          # Anti-theatre, defined once: what prints the verdicts below and what gates the suite are
+          # the same function, so a printed verdict cannot drift from the real gate. The patterns
+          # name the exact fields the probe prints - matching "sve=0" would never match
+          # "sve_bit=0", and a guard that cannot match fires on every run, which is how a check
+          # gets deleted instead of fixed. It requires all four: no SVE in either HWCAP register,
+          # the runtime detector itself false (a half-lie - HWCAP clear but the macro true - is
+          # what dispatch would act on), PR_SVE_GET_VL negative rather than masking into a byte
+          # count, and NEON still present, because "NEON/scalar fallback as the only path" is this
+          # step's premise and a core without NEON would quietly test only half of it.
+          guard_a() { # input: one hwcap-probe output; 0 = the guest really sees no SVE
+            echo "$1" | grep -q 'sve_bit=0' \
+              && echo "$1" | grep -q 'sve2_bit=0' \
+              && echo "$1" | grep -q 'prctl_sve_get_vl=-' \
+              && echo "$1" | grep -q 'macro: sve2=false sve=false neon=true'
+          }
+          guard_a_verdict() {
+            if guard_a "$1"; then echo ACCEPT; else echo REFUSE; fi
+          }
+
+          echo "=== guard A, both directions, on this runner ==="
+          # A guard that always refuses is as useless as one that always passes. The refusal
+          # direction has already run for real: run 46404353321 died on exactly this verdict for
+          # `-cpu max,sve=off`. The visible case below is the standing proof of the same
+          # direction - if guard A ever accepts a CPU with SVE plainly present, it has lost the
+          # ability to refuse anything, and that is said as an error rather than a note.
+          echo "-- under qemu -cpu max (what width does the emulator report? this must REFUSE):"
+          max_out="$("$qemu" -cpu max "$RUNNER_TEMP/hwcap" | tee /dev/stderr)"
+          max_verdict="$(guard_a_verdict "$max_out")"
+          echo "guard A on -cpu max (SVE visible; correct verdict: REFUSE): $max_verdict"
+          if [ "$max_verdict" = ACCEPT ]; then
+            echo "::error title=guard A cannot refuse::it accepted -cpu max with SVE visible; a guard that never refuses is a coin flip, and every later ACCEPT from it is theatre"
             exit 1
           fi
+
+          echo "=== candidate mechanisms: the guest's answer per -cpu spec, judged by guard A ==="
+          # None of these is assumed to work, including the ones that work on the project's own
+          # host under qemu 7.2.22. `max,sve=off` stays first because a max-core CPU with SVE
+          # switched off is the shape the step was written for; the plain ARMv8.0/8.2 models
+          # (cortex-a*, neoverse-n1 - n1 is literally the Graviton2 core this leg is about) are
+          # listed because a core that never had SVE needs no hiding, and whether 8.2 still ships
+          # them is one of the answers printed. Specs qemu rejects are named in the log and
+          # skipped: a rejection proves only that qemu lacks that spelling, nothing about SVE.
+          chosen=""
+          for c in "max,sve=off" "max,sve=off,sve2=off" "max,sve=off,sme=off" \
+                   "cortex-a53" "cortex-a72" "cortex-a76" "neoverse-n1"; do
+            echo "--- candidate: -cpu $c ---"
+            if cout="$("$qemu" -cpu "$c" "$RUNNER_TEMP/hwcap" 2>&1)"; then
+              echo "$cout" | sed 's/^/    /'
+              cv="$(guard_a_verdict "$cout")"
+              echo "    guard A: $cv"
+              if [ "$cv" = ACCEPT ] && [ -z "$chosen" ]; then chosen="$c"; fi
+            else
+              echo "    qemu rejected this -cpu spec: $(echo "$cout" | head -1)"
+            fi
+          done
+          # No candidate passed, or the loop found nothing to run at all: the step fails with the
+          # whole matrix above in its log. That is the honest negative - this runner's qemu cannot
+          # produce a CPU that reports no SVE - and it arrives as a red step, never a skipped one.
+          if [ -z "$chosen" ]; then
+            echo "::error title=no mechanism hides SVE on this runner::every -cpu candidate above failed guard A or was rejected by qemu; the forced-fallback suite cannot run here and this step refuses to skip"
+            exit 1
+          fi
+          echo "mechanism chosen by guard A from this runner's answers: -cpu $chosen"
 
           echo "=== suite, with SVE hidden ==="
           # jq is how the binary list is read, and a missing jq would otherwise show up as "cargo
@@ -463,7 +539,8 @@ jobs:
           #  - The `... with SVE2 codegen` step above rebuilt these targets with
           #    `-C target-feature=+sve2`, so this `--no-run` recompiles the generic build here. That
           #    rebuild is wanted: the binaries must be the generic ones, so *runtime* dispatch picks
-          #    the kernel. Test binaries compiled with +sve2 executed under sve=off would SIGILL.
+          #    the kernel. Test binaries compiled with +sve2 executed on the chosen no-SVE CPU would
+          #    SIGILL - and the suite guard below would report every one of them as no_result.
           #  - If that ever happens anyway (someone makes +sve2 the default), the run dies below with
           #    `no_result` for every binary rather than going green. That is guard B working, not a
           #    flake, and the message prints the binary name and its first lines.
@@ -472,7 +549,10 @@ jobs:
           echo "test binaries from cargo: ${#bins[@]}"
           start=$SECONDS ran=0 passed=0 failed=0 silent=0
           for b in "${bins[@]}"; do
-            out="$("$qemu" -cpu max,sve=off "$b" 2>&1)"; rc=$?
+            # Only ever under the mechanism guard A accepted above - never under a spec that was
+            # merely assumed to work. The probe result that earned `$chosen` its verdict is in the
+            # log directly above, printed with the qemu version, every run.
+            out="$("$qemu" -cpu "$chosen" "$b" 2>&1)"; rc=$?
             line="$(echo "$out" | grep -E 'test result: ' | tail -1)"
             if [ -z "$line" ]; then
               silent=$((silent + 1)); echo "NO RESULT from $b (rc=$rc): $(echo "$out" | head -2 | tr '\n' ' ')"
@@ -484,15 +564,17 @@ jobs:
             if [ "$rc" -ne 0 ]; then failed=$((failed + 1)); echo "$out" | tail -20; echo "FAILED: $b"; fi
           done
           elapsed=$((SECONDS - start))
-          echo "forced-fallback suite: binaries=$ran/${#bins[@]} tests=$passed failed_binaries=$failed no_result=$silent elapsed=${elapsed}s"
+          echo "forced-fallback suite: cpu=$chosen binaries=$ran/${#bins[@]} tests=$passed failed_binaries=$failed no_result=$silent elapsed=${elapsed}s"
 
-          # Three ways this step could be green while proving nothing, each refused:
+          # Four ways this step could be green while proving nothing, each refused:
+          #  - the emulator never hid SVE and the suite ran on the SVE path (guard A, above: no
+          #    mechanism gets to run the suite until the guest's own probe says it sees no SVE).
           #  - qemu could not exec the binaries at all (silent > 0): the guest loader or a missing
           #    library looks exactly like a suite that passed, because the loop only counts results.
           #  - the binary list came back empty (${#bins[@]} == 0), making "0 failures" trivially true.
           #  - every binary ran but matched no tests (tests == 0).
           if [ "${#bins[@]}" -eq 0 ] || [ "$silent" -ne 0 ] || [ "$ran" -ne "${#bins[@]}" ] || [ "$passed" -eq 0 ] || [ "$failed" -ne 0 ]; then
-            echo "::error title=forced fallback did not run::expected ${#bins[@]} binaries with results, got $ran; tests=$passed failed=$failed no_result=$silent"
+            echo "::error title=forced fallback did not run::expected ${#bins[@]} binaries with results, got $ran; cpu=$chosen tests=$passed failed=$failed no_result=$silent"
             exit 1
           fi
 
