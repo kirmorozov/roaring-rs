@@ -20,3 +20,12 @@ zip = { workspace = true, default-features = false, features = ["deflate"] }
 [[bench]]
 name = "lib"
 harness = false
+
+# The same kernels at the other scale. `lib` runs whole bitmap collections from the real roaring
+# datasets, where one array-store call is one of millions and the container merge around it costs as
+# much as the kernel does. This one puts two `ArrayStore`s in one container, so a measured call is
+# the kernel itself and a 20% difference is a difference. `benches/lib.rs` for "is the library
+# faster", this for "which kernel is faster".
+[[bench]]
+name = "container_scale"
+harness = false
