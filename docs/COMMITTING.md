@@ -49,13 +49,23 @@ conflicts.
 
 One warning while committing that: **do not stage with `git add -A` or `git add .`, stage file names.**
 `tmp/` is not in the repo's `.gitignore`, which only covers `/target`, `/Cargo.lock` and
-`/proptest-regressions`. It is excluded in some worktrees by the clone's local, unversioned
-`.git/info/exclude` - which means it is protected by luck of how the checkout was made, not by the
-repository. Linked worktrees of the shared clone inherit that line; a worktree created as its own
-clone does not, and at least one arm64 worktree on this box is exactly that. So the same `tmp/`
-directory full of rig scripts is invisible to `git status` in one worktree and sitting there waiting
-for `git add -A` in the next. Check `git status --short` before you commit, and `git check-ignore -v
-tmp/` if you want to know which kind of worktree you are standing in.
+`/proptest-regressions` — nothing in the repository keeps rig scripts, probe programs and criterion
+leftovers out of a commit. What does hide it on this box is a line in a file that is not versioned:
+line 7 (`/tmp/`) of `/home/dev/Projects/rust/roaring-rs/roaring-rs/.git/info/exclude`. Linked worktrees
+share `$GIT_COMMON_DIR/info/exclude`, so every worktree of that clone inherits the line; on 2026-11-30
+`git worktree list` shows all seven linked, and `git check-ignore -v tmp/probe` resolves to that line in
+each of them. A clone made from the repository rather than from that directory has no such line, and
+there `tmp/` is simply untracked: `git status` lists it and `git add -A` commits it.
+
+The protection is therefore real but it is not the repository's, and it does not travel with a clone.
+`git status` on its own cannot tell you which situation you are in, because "nothing to report" and
+"nothing to see" look identical; `git check-ignore -v tmp/` can, because it prints the matching pattern
+*and the file it came from*. No output means nothing is protecting you. The rule is the same in both
+cases: stage file names.
+
+A repo-level ignore rule for `tmp/` was proposed and refused by the owner: `tmp/` appearing in
+`git status` is the alarm for the very thing being guarded against, and ignoring it would hide
+scaffolding from the one place both keepers look before merging - the PR diff. Do not re-propose it.
 
 ## Before you commit
 
