@@ -1,3 +1,9 @@
 /target
 /Cargo.lock
 /proptest-regressions
+
+# Scratch and tooling output: rig scripts, probe programs, criterion leftovers.
+# Kept out of the index because it is scaffolding, not crate content. See
+# docs/COMMITTING.md: without this line the directory is only hidden in worktrees
+# that share a clone whose local .git/info/exclude happens to list it.
+/tmp/
