@@ -461,10 +461,16 @@ jobs:
           # exist on this one (the `sve2=`/`vl=` spellings, and `sve=off` hiding AT_HWCAP2 cleanly
           # on 7.2 but not on 8.2). So the enumeration below is printed verbatim every run, and the
           # mechanism at the bottom is chosen from it, not from a man page.
-          "$qemu" -cpu help 2>&1 || echo "(qemu -cpu help failed)"
+          # The list prints even though qemu-user exits nonzero for `-cpu help`, so the fallback
+          # text must not claim a failure that did not happen - a control whose own output lies
+          # about its results is the failure mode this whole step exists to refuse.
+          "$qemu" -cpu help 2>&1 || echo "(that is qemu -cpu help's full list; it just exits nonzero)"
           echo "--- max-CPU properties, asked by handing qemu a deliberately bogus one ---"
-          # Some qemu versions answer an unknown property by listing the real ones. Whether 8.2.2
-          # does is one of the questions; whatever it prints goes in the log either way.
+          # Measured answer on 8.2.2 (run 46436925665): qemu prints only
+          # `Property 'max-arm-cpu.__probe_enumerate__' not found` and enumerates nothing, and it
+          # rejects `sve2=off` the same way - there is no property that hides SVE2 on this qemu.
+          # Kept in the step because the answer is per-version and this box has now been surprised
+          # by two of them.
           "$qemu" -cpu max,__probe_enumerate__=1 "$RUNNER_TEMP/hwcap" 2>&1 | head -80 || true
 
           # Anti-theatre, defined once: what prints the verdicts below and what gates the suite are
