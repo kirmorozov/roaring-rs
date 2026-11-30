@@ -14,7 +14,9 @@
 //! Run through the Spark rig with:
 //!   spark-bench.sh <worktree> native arm64_array
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use std::hint::black_box;
+
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use roaring::RoaringBitmap;
 
 /// Cardinalities to sweep. Deliberately ragged around the vector lengths (8, 16) and around the
@@ -45,9 +47,17 @@ impl Rng {
 
 /// A single array container holding `len` values spread evenly over `0..65535`.
 fn spread(len: usize) -> RoaringBitmap {
-    values(len).into_iter().collect()
+    bitmap(&values(len))
 }
 
+/// Builds a bitmap from in-container values. `RoaringBitmap` only implements `FromIterator<u32>`,
+/// so everything here that builds a container from `values`' `u16` goes through this.
+fn bitmap<'a>(values: impl IntoIterator<Item = &'a u16>) -> RoaringBitmap {
+    values.into_iter().map(|&v| u32::from(v)).collect()
+}
+
+/// `len` distinct values spread evenly over `0..=u16::MAX`. The stride is at least 16 at every
+/// length benched here, so a neighbouring value is always a valid in-container miss.
 fn values(len: usize) -> Vec<u16> {
     let step = (u16::MAX as usize + 1) / len;
     (0..len).map(|i| (i * step) as u16).collect()
@@ -142,7 +152,7 @@ fn is_subset(c: &mut Criterion) {
     for &len in &SIZES {
         let all = values(len);
         // half of the container: every other value, so the answer is true and the merge is even
-        let half: RoaringBitmap = all.iter().step_by(2).copied().collect();
+        let half = bitmap(all.iter().step_by(2));
         let whole = spread(len);
         group.bench_function(BenchmarkId::new("half_true", len), |b| {
             b.iter(|| black_box(half.is_subset(&whole)))
@@ -155,8 +165,8 @@ fn is_subset(c: &mut Criterion) {
         // `+ 1` lands in the gap after the last value: the spread leaves at least 15 free slots
         // between values at every length benched here, so it is not in `whole`.
         broken[last] = broken[last].checked_add(1).expect("spread leaves room at the top");
-        let broken: RoaringBitmap = broken.into_iter().collect();
-        if broken.len() == len {
+        let broken = bitmap(&broken);
+        if broken.len() == len as u64 {
             // Only when the move did not collide with an existing value
             group.bench_function(BenchmarkId::new("same_false", len), |b| {
                 b.iter(|| black_box(broken.is_subset(&whole)))
@@ -165,7 +175,7 @@ fn is_subset(c: &mut Criterion) {
 
         // skewed: a tiny subset searched in a large container, where galloping beats merging
         if len >= 64 {
-            let small: RoaringBitmap = all.iter().step_by(len / 8).take(8).copied().collect();
+            let small = bitmap(all.iter().step_by(len / 8).take(8));
             group.bench_function(BenchmarkId::new("skewed_true", len), |b| {
                 b.iter(|| black_box(small.is_subset(&whole)))
             });
@@ -178,8 +188,8 @@ fn is_disjoint(c: &mut Criterion) {
     let mut group = c.benchmark_group("array_is_disjoint");
     for &len in &SIZES {
         let all = values(len);
-        let even: RoaringBitmap = all.iter().step_by(2).copied().collect();
-        let odd: RoaringBitmap = all.iter().skip(1).step_by(2).copied().collect();
+        let even = bitmap(all.iter().step_by(2));
+        let odd = bitmap(all.iter().skip(1).step_by(2));
         group.bench_function(BenchmarkId::new("true", len), |b| {
             b.iter(|| black_box(even.is_disjoint(&odd)))
         });
@@ -195,14 +205,14 @@ fn intersection_len(c: &mut Criterion) {
     let mut group = c.benchmark_group("array_intersection_len");
     for &len in &SIZES {
         let all = values(len);
-        let even: RoaringBitmap = all.iter().step_by(2).copied().collect();
+        let even = bitmap(all.iter().step_by(2));
         let whole = spread(len);
         group.bench_function(BenchmarkId::new("half", len), |b| {
             b.iter(|| black_box(even.intersection_len(&whole)))
         });
         if len >= 64 {
             // Skewed enough that `intersect` should pick the binary-search path over the merge
-            let small: RoaringBitmap = all.iter().step_by(len / 8).take(8).copied().collect();
+            let small = bitmap(all.iter().step_by(len / 8).take(8));
             group.bench_function(BenchmarkId::new("skewed", len), |b| {
                 b.iter(|| black_box(small.intersection_len(&whole)))
             });
@@ -217,10 +227,10 @@ fn intersect_ratio(c: &mut Criterion) {
     // from both sides: below the threshold the merge should win, above it the search should.
     let mut group = c.benchmark_group("array_intersect_ratio");
     let all = values(1024);
-    let large: RoaringBitmap = all.iter().copied().collect();
+    let large = bitmap(&all);
     for &small_len in &[2usize, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256] {
         let step = 1024 / small_len;
-        let small: RoaringBitmap = all.iter().step_by(step).take(small_len).copied().collect();
+        let small = bitmap(all.iter().step_by(step).take(small_len));
         // ratio 1024/small_len, i.e. 512 down to 4
         group.bench_function(BenchmarkId::new("1024_vs", small_len), |b| {
             b.iter(|| black_box(small.intersection_len(&large)))
