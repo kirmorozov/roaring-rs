@@ -390,13 +390,26 @@ jobs:
 
           echo "=== probe: what the guest process actually sees ==="
           cat > "$RUNNER_TEMP/hwcap.rs" <<'RS'
+          fn le64(b: &[u8], i: usize) -> u64 {
+              // Little-endian read written out instead of `slice.try_into()`: `TryInto` is not in the
+              // edition-2015 prelude, and rustc defaults a standalone file to 2015 unless told
+              // otherwise. That is how this probe reached the runner and failed with E0599 - a step
+              // that dies at its own instrumentation looks exactly like a step that ran fast.
+              let mut v: u64 = 0;
+              let mut k = 0;
+              while k < 8 {
+                  v |= (b[i + k] as u64) << (8 * k);
+                  k += 1;
+              }
+              v
+          }
           fn main() {
               let mut aux = std::collections::HashMap::new();
               let bytes = std::fs::read("/proc/self/auxv").unwrap_or_default();
               let mut i = 0;
               while i + 16 <= bytes.len() {
-                  let k = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
-                  let v = u64::from_ne_bytes(bytes[i + 8..i + 16].try_into().unwrap());
+                  let k = le64(&bytes, i);
+                  let v = le64(&bytes, i + 8);
                   if k == 0 { break; }
                   aux.insert(k, v);
                   i += 16;
@@ -420,7 +433,10 @@ jobs:
           }
           RS
           read -r -a flags <<< "$RUSTFLAGS"
-          rustc "${flags[@]}" -o "$RUNNER_TEMP/hwcap" "$RUNNER_TEMP/hwcap.rs"
+          # --edition stated, not inherited: a standalone file gets rustc's default (2015), and the
+          # probe should build the way the crate does (roaring/Cargo.toml: edition = "2021"). The
+          # probe itself avoids edition-sensitive syntax too, so either flag value compiles it.
+          rustc "${flags[@]}" --edition 2021 -o "$RUNNER_TEMP/hwcap" "$RUNNER_TEMP/hwcap.rs"
           echo "-- natively, no emulation (the control for the control):"
           "$RUNNER_TEMP/hwcap"
           echo "-- under qemu -cpu max (what width does the emulator report?):"
