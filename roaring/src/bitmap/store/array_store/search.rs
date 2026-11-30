@@ -280,7 +280,7 @@ pub(crate) fn lower_bounds(array: &[u16], targets: [u16; 4]) -> [usize; 4] {
     let mut size = array.len();
     while size > 1 {
         let half = size / 2;
-        for (base, &target) in bases.iter_mut().zip(targets) {
+        for (base, target) in bases.iter_mut().zip(targets) {
             // SAFETY: for each lane, `half < size` and `base + size <= array.len()`, so `base +
             // half` is in bounds (the same invariant as in `lower_bound_nonempty`, per lane).
             let mid = unsafe { *array.get_unchecked(*base + half) };
@@ -464,7 +464,7 @@ mod tests {
             let targets: Vec<u16> = (0..(len as u32 * 2).min(u32::from(u16::MAX) / 2))
                 .map(|i| (base + i * 2) as u16)
                 .collect();
-            for chunk in targets.chunks_exact(4) {
+            for chunk in targets.as_chunks::<4>().0 {
                 let targets = [chunk[0], chunk[1], chunk[2], chunk[3]];
                 assert_eq!(
                     lower_bounds(&array, targets),
