@@ -79,6 +79,27 @@ fn absent_keys(len: usize) -> Vec<u32> {
     (0..PROBES).map(|_| u32::from(v[rng.below(len)]) + 1).collect()
 }
 
+fn control(c: &mut Criterion) {
+    // The instrument's own floor: the identical probe loop with the container lookup taken out.
+    // A `contains` row is only a measurement of the search if it costs meaningfully more than this;
+    // where the two agree, the benchmark is measuring its own loop and no kernel change can show up.
+    // It also bounds what `select` costs, since that is an indexed load with no search in it.
+    let mut group = c.benchmark_group("array_control");
+    for &len in &SIZES {
+        let present = present_keys(len);
+        group.bench_function(BenchmarkId::new("probes", len), |b| {
+            b.iter(|| {
+                let mut acc = 0u64;
+                for &k in present.iter() {
+                    acc += u64::from(black_box(k) != u32::MAX);
+                }
+                black_box(acc)
+            })
+        });
+    }
+    group.finish();
+}
+
 fn contains(c: &mut Criterion) {
     let mut group = c.benchmark_group("array_contains");
     for &len in &SIZES {
@@ -302,6 +323,7 @@ fn iter_for_each(c: &mut Criterion) {
 
 criterion_group!(
     benches,
+    control,
     contains,
     rank,
     select,
