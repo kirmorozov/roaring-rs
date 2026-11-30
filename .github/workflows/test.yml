@@ -274,7 +274,12 @@ jobs:
         # renamed, change it here too.
         run: |
           out=$(cargo test -p roaring --release -- --nocapture report_cpu_features 2>&1) || true
-          echo "$out" | tail -30
+          # printed in full, on purpose. With a filter the whole run is a few lines per test binary,
+          # and truncating it could drop the one thing this step exists to show: the matched test
+          # prints wherever libtest happens to run it among the ~38 binaries, so a tail can cut it
+          # while the check below still reports the test ran - a visibility step that hides its own
+          # evidence is worse than none.
+          echo "$out"
           # absence cannot be tested for with "0 passed": all ~38 test binaries print that line when
           # the filter selects nothing from them, whether or not the test exists. It is proven by no
           # binary reporting a single pass. A failing diagnostic gets its own warning rather than
