@@ -267,11 +267,23 @@ jobs:
         # the features `is_aarch64_feature_detected!` reported, the vector length the kernels
         # derived, and whether a real call took the SVE kernel or the NEON/scalar fallback.
         # `|| true`: the test comes with the arm64 kernel work, so until it exists, and on every
-        # branch that never adds it, this step is a note rather than a red job. The filter is the
-        # test's name, agreed with the author of the kernels: if it is ever renamed, change the
-        # filter here too - a filter that matches nothing prints nothing and exits 0, which would
-        # leave this step looking like a passing diagnostic that measured nothing.
-        run: cargo test -p roaring --release -- --nocapture report_cpu_features || true
+        # branch that never adds it, this step is a note rather than a red job. Silence is the trap
+        # here - a filter that matches no test prints nothing and exits 0, so the step would look
+        # like a passing diagnostic that measured nothing. It says so on the run instead.
+        # The filter is the test's name, agreed with the author of the kernels; if it is ever
+        # renamed, change it here too.
+        run: |
+          out=$(cargo test -p roaring --release -- --nocapture report_cpu_features 2>&1) || true
+          echo "$out" | tail -30
+          # absence cannot be tested for with "0 passed": all ~38 test binaries print that line when
+          # the filter selects nothing from them, whether or not the test exists. It is proven by no
+          # binary reporting a single pass. A failing diagnostic gets its own warning rather than
+          # being reported as absent, because `|| true` keeps the step green either way.
+          if echo "$out" | grep -qE 'test result: FAILED'; then
+            echo "::warning title=kernel diagnostic failed::report_cpu_features ran and failed; this step never fails the job, so read the log above"
+          elif ! echo "$out" | grep -qE 'test result: ok\. [1-9][0-9]* passed'; then
+            echo "::notice title=kernel tier not printed::report_cpu_features did not match any test - the kernels' own feature/VL print is not on this branch yet"
+          fi
 
       # What a user who builds with `-C target-cpu=native` gets: LLVM may use everything rustc
       # derives from this runner's CPU, including inside portable code that has no runtime guard
