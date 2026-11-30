@@ -263,15 +263,23 @@ jobs:
 
       - name: Which kernel path the tests took
         # The probe above says what this CPU can do and what the build flags promise; neither says
-        # which kernel the suite actually executed. This test prints what the gate saw at run time -
-        # the features `is_aarch64_feature_detected!` reported, the vector length the kernels
-        # derived, and whether a real call took the SVE kernel or the NEON/scalar fallback.
-        # `|| true`: the test comes with the arm64 kernel work, so until it exists, and on every
-        # branch that never adds it, this step is a note rather than a red job. Silence is the trap
-        # here - a filter that matches no test prints nothing and exits 0, so the step would look
+        # which kernel the suite actually executed. This runs the kernels' own diagnostic
+        # (`bitmap::store::bitmap_store::sve::tests::report_cpu_features`), which prints what
+        # `is_aarch64_feature_detected!("sve2")` reported, the `cfg!(target_feature = ...)` facts for
+        # sve2 and neon, the vector length the kernels derived for themselves at run time, and how
+        # many times the SVE kernel entries were entered - that last one is the answer to "was this
+        # SVE code, or the fallback while SVE2 was detected?".
+        # `sve`, `neon` and `sve2` are all keys `is_aarch64_feature_detected!` accepts, on stable and
+        # on the 1.90.0 MSRV alike, so any of the three can be asked at run time; `cfg!` is not an
+        # alternative to that, it only reports what the build flags asked for. What the diagnostic
+        # prints today is the sve2 question plus `cfg!` for the rest - if it grows the other two
+        # run-time answers, that is the macro working, not something new to allow.
+        # The test is `#[cfg(test)]`-only and gated on aarch64 and std, so the counters it reads cost
+        # release builds nothing and the `--no-default-features` legs skip it.
+        # `|| true`: the test lives on the kernel branch, not on `main`, so until that lands - and on
+        # every branch that never takes it - this step is a note rather than a red job. Silence is the
+        # trap here: a filter that matches no test prints nothing and exits 0, so the step would look
         # like a passing diagnostic that measured nothing. It says so on the run instead.
-        # The filter is the test's name, agreed with the author of the kernels; if it is ever
-        # renamed, change it here too.
         run: |
           out=$(cargo test -p roaring --release -- --nocapture report_cpu_features 2>&1) || true
           # printed in full, on purpose. With a filter the whole run is a few lines per test binary,
