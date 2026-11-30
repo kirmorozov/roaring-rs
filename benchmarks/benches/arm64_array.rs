@@ -45,15 +45,9 @@ impl Rng {
 
 /// A single array container holding `len` values spread evenly over `0..65535`.
 fn spread(len: usize) -> RoaringBitmap {
-    let step = (u16::MAX as usize + 1) / len;
-    (0..len).map(|i| (i * step) as u16).collect()
+    values(len).into_iter().collect()
 }
 
-fn as_u32(values: &[u16]) -> Vec<u32> {
-    values.iter().map(|&v| u32::from(v)).collect()
-}
-
-/// `len` values spread over `0..65535`, as u16.
 fn values(len: usize) -> Vec<u16> {
     let step = (u16::MAX as usize + 1) / len;
     (0..len).map(|i| (i * step) as u16).collect()
@@ -66,17 +60,13 @@ fn present_keys(len: usize) -> Vec<u32> {
     (0..PROBES).map(|_| u32::from(v[rng.below(len)])).collect()
 }
 
-/// Probe keys that are definitely not in the container: the slots between the spread values,
-/// which are at least `step - 1 >= 1` wide for every length we bench.
+/// Probe keys that are definitely not in the container: one past a value. The spread leaves a gap
+/// of at least 15 between consecutive values at every length benched here, so `v[i] + 1` is a miss
+/// that still lands in the same container.
 fn absent_keys(len: usize) -> Vec<u32> {
     let v = values(len);
     let mut rng = Rng(0x1234_5678_9ABC_DEF0 | (len as u64) << 32);
-    (0..PROBES)
-        .map(|_| {
-            let i = rng.below(len - 1);
-            u32::from(v[i]) + 1
-        })
-        .collect()
+    (0..PROBES).map(|_| u32::from(v[rng.below(len)]) + 1).collect()
 }
 
 fn contains(c: &mut Criterion) {
@@ -158,16 +148,16 @@ fn is_subset(c: &mut Criterion) {
             b.iter(|| black_box(half.is_subset(&whole)))
         });
 
-        // same length, one value swapped out: the answer is false, and how fast that is found
-        // is the whole point of the early exit
+        // same length, one value moved into a gap: the answer is false, and how fast that is
+        // found is the whole point of the early exit
         let mut broken = all.clone();
         let last = broken.len() - 1;
-        let gap = (u16::MAX as usize + 1) / len;
-        broken[last] = broken[last].saturating_sub(gap as u16 / 2 + 1);
+        // `+ 1` lands in the gap after the last value: the spread leaves at least 15 free slots
+        // between values at every length benched here, so it is not in `whole`.
+        broken[last] = broken[last].checked_add(1).expect("spread leaves room at the top");
         let broken: RoaringBitmap = broken.into_iter().collect();
         if broken.len() == len {
-            // Only when the swap did not collide with an existing value
-            let whole = spread(len);
+            // Only when the move did not collide with an existing value
             group.bench_function(BenchmarkId::new("same_false", len), |b| {
                 b.iter(|| black_box(broken.is_subset(&whole)))
             });
@@ -217,6 +207,24 @@ fn intersection_len(c: &mut Criterion) {
                 b.iter(|| black_box(small.intersection_len(&whole)))
             });
         }
+    }
+    group.finish();
+}
+
+fn intersect_ratio(c: &mut Criterion) {
+    // Where `intersect` should hand off from the vectorized merge to the skewed binary search.
+    // `large` is fixed and `small` shrinks, so the length ratio crosses `SKEWED_THRESHOLD` (64)
+    // from both sides: below the threshold the merge should win, above it the search should.
+    let mut group = c.benchmark_group("array_intersect_ratio");
+    let all = values(1024);
+    let large: RoaringBitmap = all.iter().copied().collect();
+    for &small_len in &[2usize, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256] {
+        let step = 1024 / small_len;
+        let small: RoaringBitmap = all.iter().step_by(step).take(small_len).copied().collect();
+        // ratio 1024/small_len, i.e. 512 down to 4
+        group.bench_function(BenchmarkId::new("1024_vs", small_len), |b| {
+            b.iter(|| black_box(small.intersection_len(&large)))
+        });
     }
     group.finish();
 }
@@ -290,6 +298,7 @@ criterion_group!(
     is_subset,
     is_disjoint,
     intersection_len,
+    intersect_ratio,
     from_lsb0_bytes,
     next_many,
     iter_for_each,
