@@ -1,5 +1,6 @@
 //! Scalar arithmetic binary set operations on `ArrayStore`'s inner types
 
+use crate::bitmap::store::array_store::search;
 use crate::bitmap::store::array_store::visitor::BinaryOperationVisitor;
 use core::cmp::Ordering::*;
 
@@ -64,7 +65,7 @@ pub fn and_skewed(small: &[u16], large: &[u16], visitor: &mut impl BinaryOperati
         if large.is_empty() {
             return;
         }
-        let indexes = lower_bounds(large, targets);
+        let indexes = search::lower_bounds(large, targets);
         for (target, index) in targets.into_iter().zip(indexes) {
             if large.get(index) == Some(&target) {
                 visitor.visit_scalar(target);
@@ -73,32 +74,14 @@ pub fn and_skewed(small: &[u16], large: &[u16], visitor: &mut impl BinaryOperati
         large = &large[indexes[3]..];
     }
     for &a in remainder {
-        match large.binary_search(&a) {
-            Ok(i) => {
-                visitor.visit_scalar(a);
-                large = &large[i + 1..];
-            }
-            Err(i) => large = &large[i..],
+        let index = search::lower_bound(large, a);
+        if large.get(index) == Some(&a) {
+            visitor.visit_scalar(a);
+            large = &large[index + 1..];
+        } else {
+            large = &large[index..];
         }
     }
-}
-
-/// Binary searches for four targets at once, interleaved so they can overlap.
-/// `array` must not be empty.
-#[inline]
-fn lower_bounds(array: &[u16], targets: [u16; 4]) -> [usize; 4] {
-    let mut bases = [0; 4];
-    let mut n = array.len();
-    while n > 1 {
-        let half = n / 2;
-        for (base, target) in bases.iter_mut().zip(targets) {
-            if array[*base + half] < target {
-                *base += half;
-            }
-        }
-        n -= half;
-    }
-    core::array::from_fn(|i| bases[i] + (array[bases[i]] < targets[i]) as usize)
 }
 
 #[inline]

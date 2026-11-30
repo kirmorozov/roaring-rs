@@ -20,3 +20,7 @@ zip = { workspace = true, default-features = false, features = ["deflate"] }
 [[bench]]
 name = "lib"
 harness = false
+
+[[bench]]
+name = "arm64_array"
+harness = false

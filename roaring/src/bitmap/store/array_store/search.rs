@@ -1,0 +1,510 @@
+//! Branchless search over the sorted `u16` array behind `ArrayStore`.
+//!
+//! # Why these are written by hand
+//!
+//! `ArrayStore`'s operations are search-dominated: `contains` and `rank` are one search each,
+//! `is_subset`/`is_disjoint` walk two sorted arrays, and the skewed intersection binary searches a
+//! large array for four elements of a small one at a time. Written with `core`'s `binary_search`
+//! and `partition_point`, every level of those searches is a *three-way comparison feeding an
+//! unpredictable branch*: `core` compares, jumps on equality, and picks a half to continue with.
+//! Probes against a container are effectively random relative to its contents, so those branches
+//! mispredict often, and a mispredict costs far more than the compare-and-select that
+//! the data-dependent arithmetic compiles to.
+//!
+//! So every search here is written as data-dependent arithmetic - `base += (array[mid] < key) *
+//! half` - which LLVM turns into a `csel`, and the only branches left are the loop count (a
+//! compile-time-bounded trip, predictable) and the early exit of the subset/disjoint tests (not
+//! taken in the common case). That is a *portable* restructuring: it pays at `-C
+//! target-cpu=generic` as much as at `native`, which is the point - it does not need a target
+//! feature to work.
+//!
+//! # The vector-length question
+//!
+//! At the lengths an array container actually holds (up to `ARRAY_LIMIT`, so at most 8 KiB of
+//! L1-resident `u16`s) a linear scan is competitive with a binary search for a long time: the scan
+//! is a chain of independent vector compares at one element per lane, while a binary search pays
+//! one *dependent* load per level. Which one wins is a crossover, not a style choice, so both
+//! exist here and `LINEAR_SEARCH_MAX`/`RANK_LINEAR_MAX` say where the measured crossing is.
+//!
+//! SVE2 kernels for the same operations live beside this module and are reached only through a
+//! runtime check; whatever is not SVE2 stays correct on a CPU with no SVE at all.
+
+/// Elements at or below this length: `contains` scans the array with independent compares instead
+/// of binary searching it. Measured on the DGX Spark (see the commit that set it); at these lengths
+/// the scan is a couple of vector compares with no dependency chain, while a binary search pays one
+/// dependent load per level.
+///
+/// Setting it to 0 forces the binary search everywhere, which is what the crossover measurement
+/// does to get the other curve.
+const LINEAR_SEARCH_MAX: usize = 32;
+
+/// Like [`LINEAR_SEARCH_MAX`], for `rank`, which counts rather than finds: a scan there is a
+/// compare-and-accumulate over the whole array, so it stays ahead of a binary search to a slightly
+/// larger length.
+const RANK_LINEAR_MAX: usize = 64;
+
+/// If one side is more than this many times longer than the other, `is_subset`/`is_disjoint` binary
+/// search the short side's elements in the long one (skipping along it) instead of merging through
+/// both: merging costs `|lhs| + |rhs|` steps, searching costs `|lhs| * log(|rhs|)`.
+///
+/// Same ratio convention as [`super::SKEWED_THRESHOLD`], which picks the same strategy for
+/// intersection.
+const GALLOP_THRESHOLD: usize = 64;
+
+/// The first index of `array` whose value is >= `key`, searching a non-empty slice.
+///
+/// Branchless: the only loop branch is the trip count, and the comparison feeds arithmetic rather
+/// than a jump.
+#[inline(always)]
+fn lower_bound_nonempty(array: &[u16], key: u16) -> usize {
+    debug_assert!(!array.is_empty());
+    let mut base = 0usize;
+    let mut size = array.len();
+    while size > 1 {
+        let half = size / 2;
+        // SAFETY: `size > 1` implies `half = size / 2 < size`, and the invariant `base + size <=
+        // array.len()` (below) gives `base + half < array.len()`.
+        let mid = unsafe { *array.get_unchecked(base + half) };
+        // Both halves of the comparison are branchless: `base` advances by `half` or by nothing.
+        base += (mid < key) as usize * half;
+        size -= half;
+    }
+    // Invariant, maintained by both updates: every element before `base` is < `key`, and every
+    // element at or after `base + size` is >= `key`. At the exit `size == 1`, so the boundary is at
+    // `base` or `base + 1`, which is what the final comparison decides. It also bounds `base` by
+    // `base + size - 1 == array.len() - 1`, so the load below is in bounds.
+    // SAFETY: `base < array.len()` by the bound above.
+    let last = unsafe { *array.get_unchecked(base) };
+    base + (last < key) as usize
+}
+
+/// The first index of `array` whose value is > `key`, searching a non-empty slice.
+#[inline(always)]
+fn upper_bound_nonempty(array: &[u16], key: u16) -> usize {
+    debug_assert!(!array.is_empty());
+    let mut base = 0usize;
+    let mut size = array.len();
+    while size > 1 {
+        let half = size / 2;
+        // SAFETY: as in `lower_bound_nonempty`, `half < size` and `base + size <= array.len()`.
+        let mid = unsafe { *array.get_unchecked(base + half) };
+        base += (mid <= key) as usize * half;
+        size -= half;
+    }
+    // SAFETY: as in `lower_bound_nonempty`, `base < array.len()`.
+    let last = unsafe { *array.get_unchecked(base) };
+    base + (last <= key) as usize
+}
+
+/// The first index of `array` whose value is >= `key`, or `array.len()`.
+#[inline]
+pub(crate) fn lower_bound(array: &[u16], key: u16) -> usize {
+    if array.is_empty() {
+        0
+    } else {
+        lower_bound_nonempty(array, key)
+    }
+}
+
+/// The number of elements of `array` that are <= `key`, i.e. the first index whose value is >
+/// `key`.
+#[inline]
+pub(crate) fn upper_bound(array: &[u16], key: u16) -> usize {
+    if array.is_empty() {
+        0
+    } else {
+        upper_bound_nonempty(array, key)
+    }
+}
+
+/// Whether `key` occurs in `array`, by scanning.
+///
+/// `|` rather than `||`: every comparison is independent, so LLVM emits vector compares and a
+/// reduction instead of a chain of conditional branches. Bailing out early is exactly what this
+/// avoids.
+#[inline(always)]
+fn any_eq(array: &[u16], key: u16) -> bool {
+    let mut found = false;
+    for &value in array {
+        found |= value == key;
+    }
+    found
+}
+
+/// How many elements of `array` are <= `key`, by scanning and accumulating.
+#[inline(always)]
+fn count_le(array: &[u16], key: u16) -> usize {
+    let mut count = 0usize;
+    for &value in array {
+        count += (value <= key) as usize;
+    }
+    count
+}
+
+/// Whether `key` is in the sorted `array`.
+#[inline]
+pub(crate) fn contains(array: &[u16], key: u16) -> bool {
+    if array.len() <= LINEAR_SEARCH_MAX {
+        return any_eq(array, key);
+    }
+    let index = lower_bound(array, key);
+    // `index` can be `array.len()`; `get` keeps this a compare rather than a panic path.
+    matches!(array.get(index), Some(&value) if value == key)
+}
+
+/// The number of elements of the sorted `array` that are <= `key`.
+#[inline]
+pub(crate) fn rank(array: &[u16], key: u16) -> u64 {
+    if array.len() <= RANK_LINEAR_MAX {
+        return count_le(array, key) as u64;
+    }
+    upper_bound(array, key) as u64
+}
+
+/// Whether every element of the sorted `lhs` is in the sorted `rhs`.
+///
+/// Merging is `O(|lhs| + |rhs|)` and searching is `O(|lhs| log |rhs|)`, so the length ratio picks
+/// the algorithm; see [`GALLOP_THRESHOLD`].
+#[inline]
+pub(crate) fn is_subset(lhs: &[u16], rhs: &[u16]) -> bool {
+    match (lhs, rhs) {
+        ([], _) => true,
+        (_, []) => false,
+        (lhs, rhs) if lhs.len() * GALLOP_THRESHOLD < rhs.len() => is_subset_skip(lhs, rhs),
+        (lhs, rhs) => is_subset_merge(lhs, rhs),
+    }
+}
+
+/// Whether the sorted `lhs` and `rhs` share no element.
+#[inline]
+pub(crate) fn is_disjoint(lhs: &[u16], rhs: &[u16]) -> bool {
+    match (lhs, rhs) {
+        ([], _) | (_, []) => true,
+        (lhs, rhs) if lhs.len() * GALLOP_THRESHOLD < rhs.len() => is_disjoint_skip(lhs, rhs),
+        (lhs, rhs) => is_disjoint_merge(lhs, rhs),
+    }
+}
+
+/// Merge-based subset test, for arrays of comparable length.
+#[inline]
+fn is_subset_merge(lhs: &[u16], rhs: &[u16]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < lhs.len() && j < rhs.len() {
+        // SAFETY: both indices are below the respective length by the loop condition.
+        let a = unsafe { *lhs.get_unchecked(i) };
+        let b = unsafe { *rhs.get_unchecked(j) };
+        if a < b {
+            // `a` is behind the front of `rhs`: everything still to come in `rhs` is >= `b` > `a`,
+            // and everything already consumed from `rhs` was < some earlier element of `lhs`, which
+            // is <= `a`. So `a` is not in `rhs` and the test is over. This is the one branch, and
+            // for a subset it is never taken.
+            return false;
+        }
+        // Advance each front while it is not ahead of the other; both advance when they are equal.
+        i += (a <= b) as usize;
+        j += (b <= a) as usize;
+    }
+    i == lhs.len()
+}
+
+/// Merge-based disjointness test, for arrays of comparable length.
+#[inline]
+fn is_disjoint_merge(lhs: &[u16], rhs: &[u16]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < lhs.len() && j < rhs.len() {
+        // SAFETY: both indices are below the respective length by the loop condition.
+        let a = unsafe { *lhs.get_unchecked(i) };
+        let b = unsafe { *rhs.get_unchecked(j) };
+        if a == b {
+            return false;
+        }
+        // Whichever front is behind advances; the comparison feeds arithmetic instead of a jump.
+        i += (a < b) as usize;
+        j += (b < a) as usize;
+    }
+    true
+}
+
+/// Subset test for a short `small` and a much longer `large`: binary search `large` for each
+/// element of `small`, skipping the prefix of `large` that is now known to be too small.
+#[inline]
+fn is_subset_skip(small: &[u16], large: &[u16]) -> bool {
+    debug_assert!(!small.is_empty() && !large.is_empty());
+    let mut large = large;
+    for &value in small {
+        if large.is_empty() {
+            return false;
+        }
+        let index = lower_bound_nonempty(large, value);
+        if large.get(index) != Some(&value) {
+            return false;
+        }
+        // Everything at or before `index` in `large` is < the next value of `small`, which is
+        // greater than `value`.
+        large = &large[index + 1..];
+    }
+    true
+}
+
+/// Disjointness test for a short `small` and a much longer `large`.
+#[inline]
+fn is_disjoint_skip(small: &[u16], large: &[u16]) -> bool {
+    debug_assert!(!small.is_empty() && !large.is_empty());
+    let mut large = large;
+    for &value in small {
+        if large.is_empty() {
+            return true;
+        }
+        let index = lower_bound_nonempty(large, value);
+        if large.get(index) == Some(&value) {
+            return false;
+        }
+        // Elements before `index` are < `value`, and the values of `small` only grow, so they can
+        // be dropped without another comparison.
+        large = &large[index..];
+    }
+    true
+}
+
+/// Lower bounds of four targets in one sorted array, interleaved so the searches overlap.
+///
+/// This is the inner loop of the skewed intersection: four independent branchless binary searches,
+/// which is where the four-way interleaving pays - the loads of the four lanes are independent, so
+/// the pipeline covers their latency for free.
+///
+/// `array` must not be empty.
+#[inline(always)]
+pub(crate) fn lower_bounds(array: &[u16], targets: [u16; 4]) -> [usize; 4] {
+    debug_assert!(!array.is_empty());
+    let mut bases = [0usize; 4];
+    let mut size = array.len();
+    while size > 1 {
+        let half = size / 2;
+        for (base, &target) in bases.iter_mut().zip(targets) {
+            // SAFETY: for each lane, `half < size` and `base + size <= array.len()`, so `base +
+            // half` is in bounds (the same invariant as in `lower_bound_nonempty`, per lane).
+            let mid = unsafe { *array.get_unchecked(*base + half) };
+            *base += (mid < target) as usize * half;
+        }
+        size -= half;
+    }
+    core::array::from_fn(|lane| {
+        let base = bases[lane];
+        // SAFETY: `base <= array.len() - 1` per lane, as above.
+        let last = unsafe { *array.get_unchecked(base) };
+        base + (last < targets[lane]) as usize
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::collection::btree_set;
+    use proptest::prelude::*;
+
+    // References: the obvious definitions, straight out of `core`. Every kernel in this module is
+    // checked against these, the way `vector.rs` checks itself against `scalar.rs`.
+    fn lower_bound_reference(array: &[u16], key: u16) -> usize {
+        array.partition_point(|&x| x < key)
+    }
+
+    fn upper_bound_reference(array: &[u16], key: u16) -> usize {
+        array.partition_point(|&x| x <= key)
+    }
+
+    fn contains_reference(array: &[u16], key: u16) -> bool {
+        array.binary_search(&key).is_ok()
+    }
+
+    fn rank_reference(array: &[u16], key: u16) -> u64 {
+        array.partition_point(|&x| x <= key) as u64
+    }
+
+    fn is_subset_reference(lhs: &[u16], rhs: &[u16]) -> bool {
+        lhs.iter().all(|&x| rhs.binary_search(&x).is_ok())
+    }
+
+    fn is_disjoint_reference(lhs: &[u16], rhs: &[u16]) -> bool {
+        lhs.iter().all(|&x| rhs.binary_search(&x).is_err())
+    }
+
+    /// Lengths every per-length test must cover: around zero, around each vector length, around
+    /// each power of two, and around each constant that switches algorithm. The lengths at which a
+    /// kernel is most likely to be wrong are the ones where it stops being used.
+    fn interesting_lengths() -> Vec<usize> {
+        let mut lens = vec![0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127];
+        for &threshold in &[LINEAR_SEARCH_MAX, RANK_LINEAR_MAX, GALLOP_THRESHOLD] {
+            for delta in 0..3usize {
+                lens.extend(threshold.saturating_sub(delta)..=threshold + delta);
+            }
+        }
+        lens.extend([255, 256, 511, 512, 1023, 1024, 2048, 4095, 4096]);
+        lens.retain(|&len| len <= 4096);
+        lens.sort_unstable();
+        lens.dedup();
+        lens
+    }
+
+    /// `len` distinct values spread evenly over `0..=u16::MAX`, shifted by `offset`.
+    ///
+    /// `len <= 4096` keeps the stride at 16 or more, so a small offset cannot collide with the next
+    /// value and the highest value stays below `u16::MAX`.
+    fn spread(len: usize, offset: usize) -> Vec<u16> {
+        let step = (usize::from(u16::MAX) + 1) / len.max(1);
+        (0..len).map(|i| (i * step + offset) as u16).collect()
+    }
+
+    /// Keys to probe an array with: its own values, its neighbours, the gaps between values, and
+    /// both ends of the domain.
+    fn probe_keys(array: &[u16]) -> Vec<u16> {
+        let mut keys = vec![u16::MIN, u16::MAX];
+        for &value in array.iter().step_by(3) {
+            keys.push(value);
+            keys.extend(value.checked_sub(1));
+            keys.extend(value.checked_add(1));
+        }
+        keys
+    }
+
+    /// Checks every search kernel against its reference for one pair of sorted arrays.
+    fn check_pair(lhs: &[u16], rhs: &[u16]) {
+        assert!(lhs.windows(2).all(|w| w[0] < w[1]), "lhs must be strictly sorted");
+        assert!(rhs.windows(2).all(|w| w[0] < w[1]), "rhs must be strictly sorted");
+
+        for key in
+            lhs.iter().chain(rhs.iter()).copied().chain(probe_keys(lhs)).chain(probe_keys(rhs))
+        {
+            assert_eq!(
+                lower_bound(lhs, key),
+                lower_bound_reference(lhs, key),
+                "lower_bound({key})"
+            );
+            assert_eq!(
+                upper_bound(lhs, key),
+                upper_bound_reference(lhs, key),
+                "upper_bound({key})"
+            );
+            assert_eq!(contains(lhs, key), contains_reference(lhs, key), "contains({key})");
+            assert_eq!(rank(lhs, key), rank_reference(lhs, key), "rank({key})");
+            if !rhs.is_empty() {
+                assert_eq!(
+                    lower_bound(rhs, key),
+                    lower_bound_reference(rhs, key),
+                    "lower_bound rhs {key}"
+                );
+                assert_eq!(
+                    upper_bound(rhs, key),
+                    upper_bound_reference(rhs, key),
+                    "upper_bound rhs {key}"
+                );
+            }
+        }
+
+        assert_eq!(
+            is_subset(lhs, rhs),
+            is_subset_reference(lhs, rhs),
+            "is_subset {} -> {}",
+            lhs.len(),
+            rhs.len()
+        );
+        assert_eq!(is_disjoint(lhs, rhs), is_disjoint_reference(lhs, rhs), "is_disjoint");
+
+        if !rhs.is_empty() {
+            let first = rhs[0];
+            let last = rhs[rhs.len() - 1];
+            let middle = rhs[rhs.len() / 2];
+            for targets in [
+                [0u16; 4],
+                [u16::MAX; 4],
+                [first, middle, last, first.saturating_sub(1)],
+                [last.saturating_add(1), first, last, middle.saturating_add(1)],
+            ] {
+                assert_eq!(
+                    lower_bounds(rhs, targets),
+                    core::array::from_fn(|i| lower_bound_reference(rhs, targets[i])),
+                    "lower_bounds {targets:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kernels_match_references_at_every_interesting_length() {
+        for &len in &interesting_lengths() {
+            let lhs = spread(len, 0);
+            assert_eq!(lhs.len(), len, "spread({len}) lost values to truncation");
+            assert!(lhs.windows(2).all(|w| w[0] < w[1]), "spread({len}) is not strictly sorted");
+            for other in [0, 1, 3, len / 2, len, len + 1, 64, 4096] {
+                check_pair(&lhs, &spread(other.min(4096), 1));
+            }
+        }
+    }
+
+    #[test]
+    fn kernels_match_references_on_overlapping_arrays() {
+        for &len in &interesting_lengths() {
+            let all = spread(len, 0);
+            let even: Vec<u16> = all.iter().step_by(2).copied().collect();
+            let odd: Vec<u16> = all.iter().skip(1).step_by(2).copied().collect();
+            check_pair(&even, &odd);
+            check_pair(&odd, &even);
+            check_pair(&even, &all);
+            check_pair(&all, &even);
+            check_pair(&all, &all);
+        }
+    }
+
+    #[test]
+    fn lower_bounds_matches_reference_on_dense_targets() {
+        for &len in &[1usize, 2, 3, 7, 8, 16, 17, 64, 65, 512, 4096] {
+            let array = spread(len, 0);
+            let base = u32::from(array[0]);
+            // Sweep the whole domain, four targets at a time, so every level of every search is
+            // exercised against the reference.
+            let targets: Vec<u16> = (0..(len as u32 * 2).min(u32::from(u16::MAX) / 2))
+                .map(|i| (base + i * 2) as u16)
+                .collect();
+            for chunk in targets.chunks_exact(4) {
+                let targets = [chunk[0], chunk[1], chunk[2], chunk[3]];
+                assert_eq!(
+                    lower_bounds(&array, targets),
+                    core::array::from_fn(|i| lower_bound_reference(&array, targets[i])),
+                    "lower_bounds {targets:?} in an array of len {len}"
+                );
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_kernels_match_references(
+            lhs in btree_set(any::<u16>(), 0..=200),
+            rhs in btree_set(any::<u16>(), 0..=200),
+        ) {
+            check_pair(&Vec::from_iter(lhs), &Vec::from_iter(rhs));
+        }
+
+        #[test]
+        fn proptest_kernels_match_references_skewed(
+            small in btree_set(any::<u16>(), 0..=8),
+            large in btree_set(any::<u16>(), 0..=4096),
+        ) {
+            let small = Vec::from_iter(small);
+            let large = Vec::from_iter(large);
+            check_pair(&small, &large);
+            check_pair(&large, &small);
+        }
+
+        #[test]
+        fn proptest_search_matches_reference(
+            array in btree_set(any::<u16>(), 0..=4096),
+            key in any::<u16>(),
+        ) {
+            let array = Vec::from_iter(array);
+            prop_assert_eq!(contains(&array, key), contains_reference(&array, key));
+            prop_assert_eq!(rank(&array, key), rank_reference(&array, key));
+            prop_assert_eq!(lower_bound(&array, key), lower_bound_reference(&array, key));
+            prop_assert_eq!(upper_bound(&array, key), upper_bound_reference(&array, key));
+        }
+    }
+}

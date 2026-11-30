@@ -1,4 +1,5 @@
 mod scalar;
+mod search;
 mod vector;
 mod visitor;
 
@@ -6,7 +7,6 @@ use crate::bitmap::store::array_store::visitor::{
     BinaryOperationVisitor, CardinalityCounter, VecWriter,
 };
 use core::cmp::Ordering;
-use core::cmp::Ordering::*;
 use core::fmt::{Display, Formatter};
 use core::mem::size_of;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitXor, RangeInclusive, Sub, SubAssign};
@@ -146,7 +146,13 @@ impl ArrayStore {
 
     #[inline]
     pub fn insert(&mut self, index: u16) -> bool {
-        self.vec.binary_search(&index).map_err(|loc| self.vec.insert(loc, index)).is_err()
+        let loc = search::lower_bound(&self.vec, index);
+        if self.vec.get(loc) == Some(&index) {
+            false
+        } else {
+            self.vec.insert(loc, index);
+            true
+        }
     }
 
     pub fn insert_range(&mut self, range: RangeInclusive<u16>) -> u64 {
@@ -154,12 +160,8 @@ impl ArrayStore {
         let end = *range.end();
 
         // Figure out the starting/ending position in the vec.
-        let pos_start = self.vec.binary_search(&start).unwrap_or_else(|x| x);
-        let pos_end = pos_start
-            + match self.vec[pos_start..].binary_search(&end) {
-                Ok(x) => x + 1,
-                Err(x) => x,
-            };
+        let pos_start = search::lower_bound(&self.vec, start);
+        let pos_end = pos_start + search::upper_bound(&self.vec[pos_start..], end);
 
         // Overwrite the range in the middle - there's no need to take
         // into account any existing elements between start and end, as
@@ -195,7 +197,13 @@ impl ArrayStore {
     }
 
     pub fn remove(&mut self, index: u16) -> bool {
-        self.vec.binary_search(&index).map(|loc| self.vec.remove(loc)).is_ok()
+        let loc = search::lower_bound(&self.vec, index);
+        if self.vec.get(loc) == Some(&index) {
+            self.vec.remove(loc);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn remove_range(&mut self, range: RangeInclusive<u16>) -> u64 {
@@ -203,12 +211,8 @@ impl ArrayStore {
         let end = *range.end();
 
         // Figure out the starting/ending position in the vec.
-        let pos_start = self.vec.binary_search(&start).unwrap_or_else(|x| x);
-        let pos_end = pos_start
-            + match self.vec[pos_start..].binary_search(&end) {
-                Ok(x) => x + 1,
-                Err(x) => x,
-            };
+        let pos_start = search::lower_bound(&self.vec, start);
+        let pos_end = pos_start + search::upper_bound(&self.vec[pos_start..], end);
         self.vec.drain(pos_start..pos_end);
         (pos_end - pos_start) as u64
     }
@@ -223,7 +227,7 @@ impl ArrayStore {
     }
 
     pub fn contains(&self, index: u16) -> bool {
-        self.vec.binary_search(&index).is_ok()
+        search::contains(&self.vec, index)
     }
 
     pub fn contains_range(&self, range: RangeInclusive<u16>) -> bool {
@@ -233,10 +237,10 @@ impl ArrayStore {
         if self.vec.len() < range_count {
             return false;
         }
-        let start_i = match self.vec.binary_search(&start) {
-            Ok(i) => i,
-            Err(_) => return false,
-        };
+        let start_i = search::lower_bound(&self.vec, start);
+        if self.vec.get(start_i) != Some(&start) {
+            return false;
+        }
 
         // If there are `range_count` items, last item in the next range_count should be the
         // expected end value, because this vec is sorted and has no duplicates
@@ -244,35 +248,11 @@ impl ArrayStore {
     }
 
     pub fn is_disjoint(&self, other: &Self) -> bool {
-        let (mut i1, mut i2) = (self.vec.iter(), other.vec.iter());
-        let (mut value1, mut value2) = (i1.next(), i2.next());
-        loop {
-            match value1.and_then(|v1| value2.map(|v2| v1.cmp(v2))) {
-                None => return true,
-                Some(Equal) => return false,
-                Some(Less) => value1 = i1.next(),
-                Some(Greater) => value2 = i2.next(),
-            }
-        }
+        search::is_disjoint(self.as_slice(), other.as_slice())
     }
 
     pub fn is_subset(&self, other: &Self) -> bool {
-        let (mut i1, mut i2) = (self.iter(), other.iter());
-        let (mut value1, mut value2) = (i1.next(), i2.next());
-        loop {
-            match (value1, value2) {
-                (None, _) => return true,
-                (Some(..), None) => return false,
-                (Some(v1), Some(v2)) => match v1.cmp(v2) {
-                    Equal => {
-                        value1 = i1.next();
-                        value2 = i2.next();
-                    }
-                    Less => return false,
-                    Greater => value2 = i2.next(),
-                },
-            }
-        }
+        search::is_subset(self.as_slice(), other.as_slice())
     }
 
     pub fn intersection_len(&self, other: &Self) -> u64 {
@@ -285,8 +265,8 @@ impl ArrayStore {
         if interval.is_full() {
             return self.len();
         }
-        let start_id = self.vec.partition_point(|&f| f < interval.start());
-        let end_id = self.vec.partition_point(|&f| f <= interval.end());
+        let start_id = search::lower_bound(&self.vec, interval.start());
+        let end_id = search::upper_bound(&self.vec, interval.end());
         (end_id.saturating_sub(start_id)) as u64
     }
 
@@ -318,10 +298,7 @@ impl ArrayStore {
     }
 
     pub fn rank(&self, index: u16) -> u64 {
-        match self.vec.binary_search(&index) {
-            Ok(i) => i as u64 + 1,
-            Err(i) => i as u64,
-        }
+        search::rank(&self.vec, index)
     }
 
     pub fn select(&self, n: u16) -> Option<u16> {

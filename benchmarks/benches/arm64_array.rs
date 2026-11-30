@@ -1,0 +1,297 @@
+//! Container-scale benchmarks for the `ArrayStore` search paths.
+//!
+//! The `lib.rs` benches run against the real datasets, where a `contains` lands on whatever
+//! container the data happens to produce - often a one-element array, where a binary search has
+//! nothing to beat. These benches synthesize the curve instead: one array container, cardinality
+//! from a few lanes up to `ARRAY_LIMIT`, and the search-dominated operations
+//! (`contains`, `rank`, `select`, `is_subset`, `is_disjoint`, `intersection_len`, the
+//! bitmap->array expansion and `next_many`) measured as a function of that cardinality.
+//!
+//! They are the instrument for kernel decisions on arm64: at that size a container is L1/L2
+//! resident by construction (4096 u16 = 8 KiB), so a difference here is instructions per element,
+//! not memory bandwidth.
+//!
+//! Run through the Spark rig with:
+//!   spark-bench.sh <worktree> native arm64_array
+
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use roaring::RoaringBitmap;
+
+/// Cardinalities to sweep. Deliberately ragged around the vector lengths (8, 16) and around the
+/// power-of-two boundaries: `whilelt` tails and scalar remainders only show up at those sizes.
+const SIZES: [usize; 14] = [1, 2, 3, 7, 8, 9, 15, 16, 31, 64, 128, 512, 2048, 4096];
+
+/// Probes per iteration, so one measurement averages over many distinct search paths instead of
+/// hitting the same branch outcome 100 times in a row.
+const PROBES: usize = 64;
+
+/// Deterministic PRNG so every variant of every run probes the same keys.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// A single array container holding `len` values spread evenly over `0..65535`.
+fn spread(len: usize) -> RoaringBitmap {
+    let step = (u16::MAX as usize + 1) / len;
+    (0..len).map(|i| (i * step) as u16).collect()
+}
+
+fn as_u32(values: &[u16]) -> Vec<u32> {
+    values.iter().map(|&v| u32::from(v)).collect()
+}
+
+/// `len` values spread over `0..65535`, as u16.
+fn values(len: usize) -> Vec<u16> {
+    let step = (u16::MAX as usize + 1) / len;
+    (0..len).map(|i| (i * step) as u16).collect()
+}
+
+/// Probe keys that are in the container.
+fn present_keys(len: usize) -> Vec<u32> {
+    let v = values(len);
+    let mut rng = Rng(0x5EED_1234_ABCD_0001 | (len as u64) << 32);
+    (0..PROBES).map(|_| u32::from(v[rng.below(len)])).collect()
+}
+
+/// Probe keys that are definitely not in the container: the slots between the spread values,
+/// which are at least `step - 1 >= 1` wide for every length we bench.
+fn absent_keys(len: usize) -> Vec<u32> {
+    let v = values(len);
+    let mut rng = Rng(0x1234_5678_9ABC_DEF0 | (len as u64) << 32);
+    (0..PROBES)
+        .map(|_| {
+            let i = rng.below(len - 1);
+            u32::from(v[i]) + 1
+        })
+        .collect()
+}
+
+fn contains(c: &mut Criterion) {
+    let mut group = c.benchmark_group("array_contains");
+    for &len in &SIZES {
+        let bitmap = spread(len);
+        let present = present_keys(len);
+        group.bench_function(BenchmarkId::new("present", len), |b| {
+            b.iter(|| {
+                let mut acc = 0u64;
+                for &k in present.iter() {
+                    acc += u64::from(bitmap.contains(black_box(k)));
+                }
+                black_box(acc)
+            })
+        });
+
+        let absent = absent_keys(len);
+        group.bench_function(BenchmarkId::new("absent", len), |b| {
+            b.iter(|| {
+                let mut acc = 0u64;
+                for &k in absent.iter() {
+                    acc += u64::from(bitmap.contains(black_box(k)));
+                }
+                black_box(acc)
+            })
+        });
+    }
+    group.finish();
+}
+
+fn rank(c: &mut Criterion) {
+    let mut group = c.benchmark_group("array_rank");
+    for &len in &SIZES {
+        let bitmap = spread(len);
+        let keys = present_keys(len);
+        group.bench_function(BenchmarkId::new("rank", len), |b| {
+            b.iter(|| {
+                let mut acc = 0u64;
+                for &k in keys.iter() {
+                    acc += bitmap.rank(black_box(k));
+                }
+                black_box(acc)
+            })
+        });
+    }
+    group.finish();
+}
+
+fn select(c: &mut Criterion) {
+    // Control: `select` in an array container is an indexed load, so it bounds what a pure
+    // container-level walk costs with no search inside it.
+    let mut group = c.benchmark_group("array_select");
+    for &len in &SIZES {
+        let bitmap = spread(len);
+        let mut rng = Rng(0xACE1_0000_0000_0000 | len as u64);
+        let ns: Vec<u32> = (0..PROBES).map(|_| rng.below(len) as u32).collect();
+        group.bench_function(BenchmarkId::new("select", len), |b| {
+            b.iter(|| {
+                let mut acc = 0u64;
+                for &n in ns.iter() {
+                    acc += u64::from(bitmap.select(black_box(n)).is_some());
+                }
+                black_box(acc)
+            })
+        });
+    }
+    group.finish();
+}
+
+fn is_subset(c: &mut Criterion) {
+    let mut group = c.benchmark_group("array_is_subset");
+    for &len in &SIZES {
+        let all = values(len);
+        // half of the container: every other value, so the answer is true and the merge is even
+        let half: RoaringBitmap = all.iter().step_by(2).copied().collect();
+        let whole = spread(len);
+        group.bench_function(BenchmarkId::new("half_true", len), |b| {
+            b.iter(|| black_box(half.is_subset(&whole)))
+        });
+
+        // same length, one value swapped out: the answer is false, and how fast that is found
+        // is the whole point of the early exit
+        let mut broken = all.clone();
+        let last = broken.len() - 1;
+        let gap = (u16::MAX as usize + 1) / len;
+        broken[last] = broken[last].saturating_sub(gap as u16 / 2 + 1);
+        let broken: RoaringBitmap = broken.into_iter().collect();
+        if broken.len() == len {
+            // Only when the swap did not collide with an existing value
+            let whole = spread(len);
+            group.bench_function(BenchmarkId::new("same_false", len), |b| {
+                b.iter(|| black_box(broken.is_subset(&whole)))
+            });
+        }
+
+        // skewed: a tiny subset searched in a large container, where galloping beats merging
+        if len >= 64 {
+            let small: RoaringBitmap = all.iter().step_by(len / 8).take(8).copied().collect();
+            group.bench_function(BenchmarkId::new("skewed_true", len), |b| {
+                b.iter(|| black_box(small.is_subset(&whole)))
+            });
+        }
+    }
+    group.finish();
+}
+
+fn is_disjoint(c: &mut Criterion) {
+    let mut group = c.benchmark_group("array_is_disjoint");
+    for &len in &SIZES {
+        let all = values(len);
+        let even: RoaringBitmap = all.iter().step_by(2).copied().collect();
+        let odd: RoaringBitmap = all.iter().skip(1).step_by(2).copied().collect();
+        group.bench_function(BenchmarkId::new("true", len), |b| {
+            b.iter(|| black_box(even.is_disjoint(&odd)))
+        });
+        group.bench_function(BenchmarkId::new("false", len), |b| {
+            // same values, so the first comparison already intersects
+            b.iter(|| black_box(even.is_disjoint(&even)))
+        });
+    }
+    group.finish();
+}
+
+fn intersection_len(c: &mut Criterion) {
+    let mut group = c.benchmark_group("array_intersection_len");
+    for &len in &SIZES {
+        let all = values(len);
+        let even: RoaringBitmap = all.iter().step_by(2).copied().collect();
+        let whole = spread(len);
+        group.bench_function(BenchmarkId::new("half", len), |b| {
+            b.iter(|| black_box(even.intersection_len(&whole)))
+        });
+        if len >= 64 {
+            // Skewed enough that `intersect` should pick the binary-search path over the merge
+            let small: RoaringBitmap = all.iter().step_by(len / 8).take(8).copied().collect();
+            group.bench_function(BenchmarkId::new("skewed", len), |b| {
+                b.iter(|| black_box(small.intersection_len(&whole)))
+            });
+        }
+    }
+    group.finish();
+}
+
+fn from_lsb0_bytes(c: &mut Criterion) {
+    // Expands a bitmap into an *array* container: the ctz loop in `ArrayStore::from_lsb0_bytes`,
+    // which is the arm64 version of the x86 PDEXT trick.
+    let mut group = c.benchmark_group("array_from_lsb0_bytes");
+    for &set in &[8usize, 64, 512, 2048, 4096] {
+        // evenly spread bits inside one container
+        let mut bytes = vec![0u8; 8192];
+        let step = (8192 * 8) / set;
+        for i in 0..set {
+            let bit = i * step;
+            bytes[bit / 8] |= 1 << (bit % 8);
+        }
+        group.bench_function(BenchmarkId::new("one_container", set), |b| {
+            b.iter(|| black_box(RoaringBitmap::from_lsb0_bytes(black_box(0), black_box(&bytes))))
+        });
+    }
+    group.finish();
+}
+
+fn next_many(c: &mut Criterion) {
+    let mut group = c.benchmark_group("array_next_many");
+    for &len in &SIZES {
+        let bitmap = spread(len);
+        let mut buf = vec![0u32; 256];
+        group.bench_function(BenchmarkId::new("iter", len), |b| {
+            b.iter(|| {
+                let mut iter = bitmap.iter();
+                let mut acc = 0u64;
+                loop {
+                    let n = iter.next_many(&mut buf).len();
+                    if n == 0 {
+                        break;
+                    }
+                    acc += u64::from(buf[n - 1]);
+                }
+                black_box(acc)
+            })
+        });
+    }
+    group.finish();
+}
+
+fn iter_for_each(c: &mut Criterion) {
+    // The plain `for x in bitmap` path over an array container, which is what `next_many`'s
+    // scalar loop is compared against.
+    let mut group = c.benchmark_group("array_iter");
+    for &len in &SIZES {
+        let bitmap = spread(len);
+        group.bench_function(BenchmarkId::new("for_each", len), |b| {
+            b.iter(|| {
+                let mut acc = 0u64;
+                for x in bitmap.iter() {
+                    acc += u64::from(black_box(x));
+                }
+                black_box(acc)
+            })
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    contains,
+    rank,
+    select,
+    is_subset,
+    is_disjoint,
+    intersection_len,
+    from_lsb0_bytes,
+    next_many,
+    iter_for_each,
+);
+criterion_main!(benches);
