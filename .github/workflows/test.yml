@@ -334,6 +334,138 @@ jobs:
           cargo test -p roaring --release
           cargo test -p roaring --release --no-default-features
 
+      # The one correctness case no machine in the fleet can produce: every runner and every target
+      # we deploy to has SVE2, so nothing above ever runs the NEON/scalar fallbacks *as the only
+      # path*. A Graviton2-class box, or the pool changing under us, is the case that SIGILLs in
+      # front of a user, and until this step the only thing holding that path up was review.
+      #
+      # QEMU user mode gives it to us by lying about the CPU. What was measured before writing this
+      # step (qemu 7.2.22, cross-compiled suite, x86_64 host):
+      #   -cpu max          AT_HWCAP=0xecfffffb (SVE bit 22 set)   VL=64 bytes   macro sve2=true
+      #   -cpu max,sve=off  AT_HWCAP=0xecbffffb (SVE bit 22 clear)              macro sve2=false
+      # and the whole `-p roaring --release` suite - 37 binaries, 599 tests - passed with zero
+      # failures under both. So `-cpu` really does reach the process's view of the CPU and the
+      # runtime detection follows it; NEON stays available, which is the fallback's own premise.
+      #
+      # What is NOT true, and was assumed before it was checked: `sve2=off`, `vl=256`, `sve-max-vl`
+      # and `sve-vlen` are not qemu properties and are rejected outright. Only `sve=` exists. That
+      # is why nothing here claims a vector length in its name: the `-cpu max` probe below prints
+      # whatever width the emulator actually reports (64 bytes on 7.2) rather than a number someone
+      # put in a flag. A step called "VL=256" that silently ran at 16 would be the same lie as a
+      # filter that matched no test, just told by the title instead of the output.
+      #
+      # Scope, stated so nobody reads more into it: the default-feature release suite, on stable,
+      # reusing the artifacts the `Test release` step already built. Not the `--no-default-features`
+      # half (~669 more tests), not the debug profile, not the benchmarks crate. Measured cost was
+      # ~15 min on a fast x86 host; the number for GitHub's ARM pool goes in the PR body, not here.
+      - name: Forced fallback - suite with SVE hidden
+        if: matrix.rust == 'stable' && steps.caps.outputs.sve == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static
+          qemu="$(command -v qemu-aarch64-static || command -v qemu-aarch64)"
+          echo "qemu: $("$qemu" --version | head -1)"
+
+          # If the runner itself stopped having SVE, this leg proves nothing: hiding SVE from a
+          # process that was never offered it is not an experiment. Say so on the run instead of
+          # going green - the same rule the SVE2 codegen leg follows, inverted.
+          if [ "${{ steps.caps.outputs.sve }}" != "true" ]; then
+            echo "::warning title=forced fallback skipped::runner reports no SVE, so the qemu control is vacuous"
+            exit 0
+          fi
+
+          echo "=== probe: what the guest process actually sees ==="
+          cat > "$RUNNER_TEMP/hwcap.rs" <<'RS'
+          fn main() {
+              let mut aux = std::collections::HashMap::new();
+              let bytes = std::fs::read("/proc/self/auxv").unwrap_or_default();
+              let mut i = 0;
+              while i + 16 <= bytes.len() {
+                  let k = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+                  let v = u64::from_ne_bytes(bytes[i + 8..i + 16].try_into().unwrap());
+                  if k == 0 { break; }
+                  aux.insert(k, v);
+                  i += 16;
+              }
+              let (hwcap, hwcap2) = (aux.get(&16).copied().unwrap_or(0), aux.get(&26).copied().unwrap_or(0));
+              // prctl(PR_SVE_GET_VL). Negative is the honest answer when SVE is absent: -EINVAL.
+              // Masking it into a byte count is how a self-check becomes a confident lie.
+              let vl: i64;
+              unsafe {
+                  std::arch::asm!("svc #0",
+                      inlateout("x0") 51i64 => vl,
+                      in("x1") 0i64, in("x2") 0i64, in("x3") 0i64, in("x4") 0i64,
+                      in("x8") 167i64, options(nostack));
+              }
+              println!("AT_HWCAP=0x{:x} sve_bit={} AT_HWCAP2=0x{:x} sve2_bit={} prctl_sve_get_vl={} ({} bytes)",
+                  hwcap, (hwcap >> 22) & 1, hwcap2, (hwcap2 >> 1) & 1, vl, if vl > 0 { vl & 0xffff } else { 0 });
+              println!("macro: sve2={} sve={} neon={}",
+                  std::arch::is_aarch64_feature_detected!("sve2"),
+                  std::arch::is_aarch64_feature_detected!("sve"),
+                  std::arch::is_aarch64_feature_detected!("neon"));
+          }
+          RS
+          read -r -a flags <<< "$RUSTFLAGS"
+          rustc "${flags[@]}" -o "$RUNNER_TEMP/hwcap" "$RUNNER_TEMP/hwcap.rs"
+          echo "-- natively, no emulation (the control for the control):"
+          "$RUNNER_TEMP/hwcap"
+          echo "-- under qemu -cpu max (what width does the emulator report?):"
+          "$qemu" -cpu max "$RUNNER_TEMP/hwcap"
+          echo "-- under qemu -cpu max,sve=off (the case this step exists for):"
+          off_out="$("$qemu" -cpu max,sve=off "$RUNNER_TEMP/hwcap" | tee /dev/stderr)"
+
+          # Anti-theatre: if the emulator did not actually hide SVE, every "pass" below is a pass on
+          # the SVE path and the step is a lie. Fail loudly rather than report coverage that is not there.
+          # The patterns name the fields the probe prints, so they are checked against the format above
+          # rather than against a guess: matching "sve=0" would never match "sve_bit=0", and a guard that
+          # cannot match fires on every run, which is how a check gets deleted instead of fixed.
+          if ! echo "$off_out" | grep -q 'sve_bit=0' || ! echo "$off_out" | grep -q 'sve2_bit=0' \
+             || ! echo "$off_out" | grep -q 'macro: sve2=false'; then
+            echo "::error title=forced fallback proves nothing::qemu -cpu max,sve=off still reports SVE to the guest; the suite below would be testing the SVE path"
+            exit 1
+          fi
+
+          echo "=== suite, with SVE hidden ==="
+          # jq is how the binary list is read, and a missing jq would otherwise show up as "cargo
+          # listed no test binaries" - the right verdict for the wrong reason. Name the real cause.
+          command -v jq >/dev/null || { echo "::error title=forced fallback cannot enumerate::jq is not on this runner, so the test-binary list cannot be read"; exit 1; }
+          # The binary list comes from cargo, at the job's default flags. Two things worth knowing:
+          #  - The `... with SVE2 codegen` step above rebuilt these targets with
+          #    `-C target-feature=+sve2`, so this `--no-run` recompiles the generic build here. That
+          #    rebuild is wanted: the binaries must be the generic ones, so *runtime* dispatch picks
+          #    the kernel. Test binaries compiled with +sve2 executed under sve=off would SIGILL.
+          #  - If that ever happens anyway (someone makes +sve2 the default), the run dies below with
+          #    `no_result` for every binary rather than going green. That is guard B working, not a
+          #    flake, and the message prints the binary name and its first lines.
+          cargo test -p roaring --release --no-run --message-format=json > "$RUNNER_TEMP/norun.json"
+          mapfile -t bins < <(jq -r 'select(.executable != null) | .executable' "$RUNNER_TEMP/norun.json" | sort -u)
+          echo "test binaries from cargo: ${#bins[@]}"
+          start=$SECONDS ran=0 passed=0 failed=0 silent=0
+          for b in "${bins[@]}"; do
+            out="$("$qemu" -cpu max,sve=off "$b" 2>&1)"; rc=$?
+            line="$(echo "$out" | grep -E 'test result: ' | tail -1)"
+            if [ -z "$line" ]; then
+              silent=$((silent + 1)); echo "NO RESULT from $b (rc=$rc): $(echo "$out" | head -2 | tr '\n' ' ')"
+              continue
+            fi
+            ran=$((ran + 1))
+            n="$(echo "$line" | sed -E 's/.*test result: ok\. ([0-9]+) passed.*/\1/;t;s/.*//' )"
+            passed=$((passed + ${n:-0}))
+            if [ "$rc" -ne 0 ]; then failed=$((failed + 1)); echo "$out" | tail -20; echo "FAILED: $b"; fi
+          done
+          elapsed=$((SECONDS - start))
+          echo "forced-fallback suite: binaries=$ran/${#bins[@]} tests=$passed failed_binaries=$failed no_result=$silent elapsed=${elapsed}s"
+
+          # Three ways this step could be green while proving nothing, each refused:
+          #  - qemu could not exec the binaries at all (silent > 0): the guest loader or a missing
+          #    library looks exactly like a suite that passed, because the loop only counts results.
+          #  - the binary list came back empty (${#bins[@]} == 0), making "0 failures" trivially true.
+          #  - every binary ran but matched no tests (tests == 0).
+          if [ "${#bins[@]}" -eq 0 ] || [ "$silent" -ne 0 ] || [ "$ran" -ne "${#bins[@]}" ] || [ "$passed" -eq 0 ] || [ "$failed" -ne 0 ]; then
+            echo "::error title=forced fallback did not run::expected ${#bins[@]} binaries with results, got $ran; tests=$passed failed=$failed no_result=$silent"
+            exit 1
+          fi
+
   miri:
     runs-on: ubuntu-latest
     needs: build
