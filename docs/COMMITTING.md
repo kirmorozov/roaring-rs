@@ -40,12 +40,17 @@ Scaffolding stays out of every commit, on every branch:
 - dataset archives, criterion output, `*.json` result trees, logs, screenshots;
 - scratch crates, work-in-progress patches, notes and decision docs.
 
-All of that lives in `tmp/` (gitignored) in a worktree, or on the Spark under
-`~/Projects/roaring-rs`. If a file only exists to make somebody's measurement run, it is not a
-commit candidate. The one exception is a benchmark a reviewer can run: it goes in a **new** file
-`benchmarks/benches/<topic>.rs` plus that topic's own `[[bench]]` entry in
-`benchmarks/Cargo.toml`, never by editing `benchmarks/benches/lib.rs` or
-`benchmarks/benches/datasets/mod.rs` - those are shared and cause conflicts.
+All of that lives in `tmp/` in a worktree, or on the Spark under `~/Projects/roaring-rs`. If a file
+only exists to make somebody's measurement run, it is not a commit candidate. The one exception is a
+benchmark a reviewer can run: it goes in a **new** file `benchmarks/benches/<topic>.rs` plus that
+topic's own `[[bench]]` entry in `benchmarks/Cargo.toml`, never by editing
+`benchmarks/benches/lib.rs` or `benchmarks/benches/datasets/mod.rs` - those are shared and cause
+conflicts.
+
+One warning while committing that: the repo's `.gitignore` covers `/target`, `/Cargo.lock` and
+`/proptest-regressions`, **not** `tmp/`, so a scratch directory under `tmp/` is untracked but not
+ignored. Stage file names, never `git add -A` or `git add .`, or a rig script goes into the commit
+with the code.
 
 ## Before you commit
 
