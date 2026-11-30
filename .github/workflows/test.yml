@@ -180,7 +180,6 @@ jobs:
           echo "=== cpu ==="
           uname -m
           lscpu | grep -E '^(Architecture|Machine type|Model name|Vendor|Flags)' || true
-          grep -m1 -E '^CPU implementer|^CPU architecture|^CPU variant|^CPU part' /proc/cpuinfo || true
           grep -E '^(CPU implementer|CPU architecture|CPU variant|CPU part|Features)' /proc/cpuinfo | sort -u || true
           echo "=== sve / hwcap ==="
           python3 - <<'PY' || true
@@ -290,13 +289,14 @@ jobs:
           cargo test -p roaring --release --no-default-features
 
       # The rig's `sve2` variant, and the leg that pins the tier instead of asking for whatever the
-      # runner turns out to be: `-C target-feature=+sve2` covers SVE2 codegen even on a runner where
-      # rustc cannot identify the CPU, and it is the only thing that turns the `no_std` path's
-      # compile-time `cfg!(target_feature = "sve2")` gate on - without it that gate is never executed
-      # in CI. Gated on the probe because it is the leg that would take an illegal instruction on a
-      # CPU without SVE2; when the probe finds no SVE2 it prints a loud SKIPPED line, so a run that
-      # did not cover SVE2 never looks like one that did. The Test steps above run either way: a
-      # machine without SVE2 has to pass through the fallbacks, which is a correctness case.
+      # runner turns out to be: `-C target-feature=+sve2` compiles SVE2 whether or not rustc can
+      # identify the CPU it was handed, so this coverage does not depend on which machine GitHub
+      # gives us, and it is the only thing that turns the `no_std` path's compile-time
+      # `cfg!(target_feature = "sve2")` gate on - without it that gate is never executed in CI.
+      # Gated on the probe because it is the leg that would take an illegal instruction on a CPU
+      # without SVE2; when the probe finds no SVE2 it prints a loud SKIPPED line, so a run that did
+      # not cover SVE2 never looks like one that did. The Test steps above run either way: a machine
+      # without SVE2 has to pass through the fallbacks, which is a correctness case.
       - name: Test release with SVE2 codegen
         if: matrix.rust == 'stable' && steps.caps.outputs.sve2 == 'true'
         env:
