@@ -328,6 +328,37 @@ mod tests {
         lhs.iter().all(|&x| rhs.binary_search(&x).is_err())
     }
 
+    /// `ArrayStore::contains_range` and `ArrayStore::intersection_len_interval`, rebuilt here out of
+    /// the same kernels the dispatch uses. Every kernel has its own reference; these two are what the
+    /// call sites actually compute, and they are what a plausible-but-wrong kernel breaks first - a
+    /// `lower_bound` that is right on its own and wrong when paired with `upper_bound` passes every
+    /// per-kernel test and still returns the wrong cardinality.
+    fn contains_range_via_kernels(array: &[u16], start: u16, end: u16) -> bool {
+        let range_count = usize::from(end - start) + 1;
+        if array.len() < range_count {
+            return false;
+        }
+        let start_i = lower_bound(array, start);
+        if array.get(start_i) != Some(&start) {
+            return false;
+        }
+        array.get(start_i + range_count - 1) == Some(&end)
+    }
+
+    fn contains_range_reference(array: &[u16], start: u16, end: u16) -> bool {
+        (start..=end).all(|v| array.binary_search(&v).is_ok())
+    }
+
+    fn interval_len_via_kernels(array: &[u16], start: u16, end: u16) -> usize {
+        let start_id = lower_bound(array, start);
+        let end_id = upper_bound(array, end);
+        end_id.saturating_sub(start_id)
+    }
+
+    fn interval_len_reference(array: &[u16], start: u16, end: u16) -> usize {
+        array.iter().filter(|&&v| start <= v && v <= end).count()
+    }
+
     /// Lengths every per-length test must cover: around zero, around each vector length, around
     /// each power of two, and around each constant that switches algorithm. The lengths at which a
     /// kernel is most likely to be wrong are the ones where it stops being used.
@@ -475,6 +506,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_dispatch_compositions_match_references() {
+        for &len in &interesting_lengths() {
+            let array = spread(len, 0);
+            // Anchors at values, one past values, and both ends of the domain: the cases where
+            // `lower_bound` and `upper_bound` can disagree about where a range starts and ends.
+            let step = (len / 32).max(1);
+            let mut anchors = vec![u16::MIN, u16::MAX];
+            for &v in array.iter().step_by(step) {
+                anchors.push(v);
+                anchors.push(v.saturating_add(1));
+                anchors.push(v.saturating_sub(1));
+            }
+            for &start in &anchors {
+                for width in [0usize, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64] {
+                    let end = start.saturating_add(width as u16);
+                    assert_eq!(
+                        contains_range_via_kernels(&array, start, end),
+                        contains_range_reference(&array, start, end),
+                        "contains_range {start}..={end} in an array of len {len}"
+                    );
+                    assert_eq!(
+                        interval_len_via_kernels(&array, start, end),
+                        interval_len_reference(&array, start, end),
+                        "intersection_len_interval {start}..={end} in an array of len {len}"
+                    );
+                }
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn proptest_kernels_match_references(
@@ -499,12 +561,52 @@ mod tests {
         fn proptest_search_matches_reference(
             array in btree_set(any::<u16>(), 0..=4096),
             key in any::<u16>(),
+            which in 0u8..4,
         ) {
             let array = Vec::from_iter(array);
+            // A uniform `u16` almost never lands on a value the container holds, and the hit path is
+            // where the interesting code lives. Worse, the search's two comparisons (the loop's select
+            // and the final correction) are equivalent everywhere except where the loop leaves `base`
+            // sitting on the key itself - which is only reachable when the key is the array's minimum.
+            // Mutating the final `<` to `<=` and watching this proptest stay green proved a random
+            // "hit" is not enough, so a third of the cases probe the two ends and a third a random
+            // element.
+            let key = match which {
+                0 if !array.is_empty() => array[0],
+                1 if !array.is_empty() => array[array.len() - 1],
+                2 if !array.is_empty() => array[usize::from(key) % array.len()],
+                _ => key,
+            };
             prop_assert_eq!(contains(&array, key), contains_reference(&array, key));
             prop_assert_eq!(rank(&array, key), rank_reference(&array, key));
             prop_assert_eq!(lower_bound(&array, key), lower_bound_reference(&array, key));
             prop_assert_eq!(upper_bound(&array, key), upper_bound_reference(&array, key));
+        }
+
+        #[test]
+        fn proptest_dispatch_compositions(
+            array in btree_set(any::<u16>(), 0..=4096),
+            start in any::<u16>(),
+            width in 0u16..64u16,
+        ) {
+            let array = Vec::from_iter(array);
+            let end = start.saturating_add(width);
+            prop_assert_eq!(
+                contains_range_via_kernels(&array, start, end),
+                contains_range_reference(&array, start, end),
+                "contains_range {}..={} over {} values",
+                start,
+                end,
+                array.len()
+            );
+            prop_assert_eq!(
+                interval_len_via_kernels(&array, start, end),
+                interval_len_reference(&array, start, end),
+                "intersection_len_interval {}..={} over {} values",
+                start,
+                end,
+                array.len()
+            );
         }
     }
 }
