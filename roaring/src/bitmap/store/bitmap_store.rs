@@ -8,6 +8,39 @@ use crate::bitmap::util;
 
 use super::{ArrayStore, Interval};
 
+#[cfg(target_arch = "aarch64")]
+mod sve;
+
+/// Sum of the population counts of `words`.
+///
+/// On aarch64 this uses an SVE2 kernel when the CPU has it: at `-C target-cpu=generic` LLVM has no
+/// population-count instruction to emit and no way to vectorize the reduction, so the scalar loop
+/// it produces costs several times what the hardware can do. Everywhere else the iterator is left
+/// to LLVM, which vectorizes it once `popcnt`/`neon` are enabled.
+#[inline]
+fn popcount_sum(words: &[u64]) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    if sve::have_sve2() {
+        // SAFETY: `have_sve2` consulted the kernel's hardware capability bits, so SVE2 is
+        // available on this CPU, and `words` is a valid slice by construction.
+        return unsafe { sve::popcount_sum(words) };
+    }
+    words.iter().map(|word| u64::from(word.count_ones())).sum()
+}
+
+/// Sum of the population counts of `a & b`, for two equal-length word slices.
+#[inline]
+fn and_popcount_sum(a: &[u64], b: &[u64]) -> u64 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "aarch64")]
+    if sve::have_sve2() {
+        // SAFETY: SVE2 availability was just checked; both slices are valid and, by the assertion
+        // above and the callers below, equally long, which is what bounds the kernel's loads.
+        return unsafe { sve::and_popcount_sum(a, b) };
+    }
+    a.iter().zip(b).map(|(x, y)| u64::from((x & y).count_ones())).sum()
+}
+
 #[cfg(not(feature = "std"))]
 use alloc::boxed::Box;
 #[cfg(not(feature = "std"))]
@@ -33,7 +66,7 @@ impl BitmapStore {
     }
 
     pub fn try_from(len: u64, bits: Box<[u64; BITMAP_LENGTH]>) -> Result<BitmapStore, Error> {
-        let actual_len = bits.iter().map(|v| v.count_ones() as u64).sum();
+        let actual_len = popcount_sum(&bits[..]);
         if len != actual_len {
             Err(Error { kind: ErrorKind::Cardinality { expected: len, actual: actual_len } })
         } else {
@@ -136,22 +169,21 @@ impl BitmapStore {
 
         // Keep track of the number of bits that were already set to
         // return how many new bits were set later
-        let mut existed = (self.bits[start_key] & mask).count_ones();
+        let mut existed = u64::from((self.bits[start_key] & mask).count_ones());
 
         self.bits[start_key] |= mask;
 
         // Set the full blocks, tracking the number of set bits
-        for i in (start_key + 1)..end_key {
-            existed += self.bits[i].count_ones();
-            self.bits[i] = u64::MAX;
-        }
+        let middle = &mut self.bits[start_key + 1..end_key];
+        existed += popcount_sum(middle);
+        middle.fill(u64::MAX);
 
         // Set the end bits in the last chunk (MSB -> end_bit)
         let mask = if end_bit == 63 { u64::MAX } else { (1 << (end_bit + 1)) - 1 };
-        existed += (self.bits[end_key] & mask).count_ones();
+        existed += u64::from((self.bits[end_key] & mask).count_ones());
         self.bits[end_key] |= mask;
 
-        let inserted = end as u64 - start as u64 + 1 - existed as u64;
+        let inserted = end as u64 - start as u64 + 1 - existed;
         self.len += inserted;
         inserted
     }
@@ -207,25 +239,19 @@ impl BitmapStore {
             return removed;
         }
 
-        let mut removed = 0;
+        let mut removed = 0u64;
         // start key bits
-        removed += (self.bits[start_key] & (u64::MAX << start_bit)).count_ones();
+        removed += u64::from((self.bits[start_key] & (u64::MAX << start_bit)).count_ones());
         self.bits[start_key] &= !(u64::MAX << start_bit);
         // counts bits in between
-        for word in &self.bits[start_key + 1..end_key] {
-            removed += word.count_ones();
-            // When popcnt is available zeroing in this loop is faster,
-            // but we opt to perform reasonably on most cpus by zeroing after.
-            // By doing that the compiler uses simd to count ones.
-        }
-        // do zeroing outside the loop
-        for word in &mut self.bits[start_key + 1..end_key] {
-            *word = 0;
-        }
+        let middle = &mut self.bits[start_key + 1..end_key];
+        removed += popcount_sum(middle);
+        // When popcnt is available zeroing in the counting loop is faster, but we opt to
+        // perform reasonably on most cpus by zeroing separately.
+        middle.fill(0);
         // end key bits
-        removed += (self.bits[end_key] & (u64::MAX >> (63 - end_bit))).count_ones();
+        removed += u64::from((self.bits[end_key] & (u64::MAX >> (63 - end_bit))).count_ones());
         self.bits[end_key] &= !(u64::MAX >> (63 - end_bit));
-        let removed = u64::from(removed);
         self.len -= removed;
         removed
     }
@@ -313,8 +339,7 @@ impl BitmapStore {
     pub fn rank(&self, index: u16) -> u64 {
         let (key, bit) = (key(index), bit(index));
 
-        self.bits[..key].iter().map(|v| v.count_ones() as u64).sum::<u64>()
-            + (self.bits[key] << (63 - bit)).count_ones() as u64
+        popcount_sum(&self.bits[..key]) + (self.bits[key] << (63 - bit)).count_ones() as u64
     }
 
     pub fn select(&self, n: u16) -> Option<u16> {
@@ -333,7 +358,7 @@ impl BitmapStore {
     }
 
     pub fn intersection_len_bitmap(&self, other: &BitmapStore) -> u64 {
-        self.bits.iter().zip(other.bits.iter()).map(|(&a, &b)| (a & b).count_ones() as u64).sum()
+        and_popcount_sum(&self.bits[..], &other.bits[..])
     }
 
     pub(crate) fn intersection_len_interval(&self, interval: &Interval) -> u64 {
