@@ -47,10 +47,15 @@ topic's own `[[bench]]` entry in `benchmarks/Cargo.toml`, never by editing
 `benchmarks/benches/lib.rs` or `benchmarks/benches/datasets/mod.rs` - those are shared and cause
 conflicts.
 
-One warning while committing that: the repo's `.gitignore` covers `/target`, `/Cargo.lock` and
-`/proptest-regressions`, **not** `tmp/`, so a scratch directory under `tmp/` is untracked but not
-ignored. Stage file names, never `git add -A` or `git add .`, or a rig script goes into the commit
-with the code.
+One warning while committing that: **do not stage with `git add -A` or `git add .`, stage file names.**
+`tmp/` is not in the repo's `.gitignore`, which only covers `/target`, `/Cargo.lock` and
+`/proptest-regressions`. It is excluded in some worktrees by the clone's local, unversioned
+`.git/info/exclude` - which means it is protected by luck of how the checkout was made, not by the
+repository. Linked worktrees of the shared clone inherit that line; a worktree created as its own
+clone does not, and at least one arm64 worktree on this box is exactly that. So the same `tmp/`
+directory full of rig scripts is invisible to `git status` in one worktree and sitting there waiting
+for `git add -A` in the next. Check `git status --short` before you commit, and `git check-ignore -v
+tmp/` if you want to know which kind of worktree you are standing in.
 
 ## Before you commit
 
