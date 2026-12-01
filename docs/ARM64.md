@@ -359,11 +359,15 @@ which is the part that transfers.
   with the reading taken after the run judged at bar + 1 (your own criterion thread is about 1.0 of
   `loadavg` here) and the worst reading taken *during* the run at 2× the bar, because that is the only
   one that can see a co-tenant that arrived mid-measurement. Those three bars come from this box's own
-  history rather than from theory: good legs have landed at `load=` 1.30-2.69 and bad ones at 4.6-6.9,
-  the box idles near 2.4, and its usual co-tenant is somebody else's vLLM job, so the rig waits out a
-  burst instead of stepping over it (`tmp/rig/rig.sh`, the comments around the load guard). Nobody
-  lowers the bar to make a leg passable, and a bar tighter than the measuring thread's own cost kills
-  good legs box-wide: a bar no measurement can satisfy is a refusal machine, not rigour.
+  history rather than from theory — the rig's records of what good and bad legs look like here: good
+  legs land at `load=` 1.30-2.69 and bad ones at 4.6-6.9, the box idles near 2.4, and its usual co-tenant
+  is somebody else's vLLM job, so the guard waits a burst out instead of stepping over it. Those numbers
+  are quoted, not cited, and deliberately so: the rig is this fork's own out-of-tree harness, kept out of
+  the repository on purpose so a performance PR can never become a debate about harness code (see the note
+  at the top of this section), so there is no file here for a reader to open. Anyone repeating these bars
+  should publish their own leg history rather than trust ours. Nobody lowers the bar to make a leg
+  passable, and a bar tighter than the measuring thread's own cost kills good legs box-wide: a bar no
+  measurement can satisfy is a refusal machine, not rigour.
   There is an override (`RIG_NO_GUARD=1`); it is for bring-up and a row measured under it is never
   quotable. Quote the stamp line the rig printed — `load=`/`load_pre=`/`peak=` and the boot id —
   alongside any table you publish.
@@ -387,8 +391,9 @@ which is the part that transfers.
 - The full suite is ~504 benchmarks; a sweep is roughly 40 minutes at 5 s per measurement. Triage with
   a filter. `census-income` reaches 126 ids across every group; `select`, `rank`, `insert_range` and
   `contains` are the cheap non-dataset ones. The dataset benches need the real-roaring-datasets
-  archives; `ROARINGRS_BENCH_OFFLINE=true` reads them from `benchmarks/real-roaring-datasets/` instead
-  of fetching them.
+  archives; `ROARINGRS_BENCH_OFFLINE=true` (read in `benchmarks/benches/datasets/mod.rs`) makes them come
+  from a local `benchmarks/real-roaring-datasets/` instead of being fetched — that directory is untracked
+  by design, it is the `/real-roaring-datasets` entry in `benchmarks/.gitignore`.
 - `perf` may be unusable: on our bench box unprivileged PMU access is refused and there is no sudo to
   change it. Use timings plus `rustc --emit=asm` and `objdump` for codegen checks rather than chasing
   PMU counters.
