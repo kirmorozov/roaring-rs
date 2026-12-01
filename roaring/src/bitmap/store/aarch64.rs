@@ -202,35 +202,6 @@ pub(crate) mod sve2 {
         count as usize
     }
 
-    /// The lanes of `a` that also appear in `b`, packed to the front of `dst`, and how many.
-    ///
-    /// `dst` must have room for [`LANES`](super::LANES) `u16`; all of them are written, only the
-    /// first `n` of which are meaningful.
-    ///
-    /// The compaction is the swizzle `TBL` does best, because SVE cannot do it here: a predicated
-    /// `ST1H` stores each active lane at its own offset, and `COMPACT` needs FEAT_SVE2p2.
-    ///
-    /// ### Safety
-    ///
-    /// The CPU must implement SVE2, `a` and `b` must each be readable for [`LANES`](super::LANES)
-    /// `u16`, and `dst` writable for the same.
-    // `#[inline]` rather than `#[inline(always)]`: rustc rejects the latter together with
-    // `#[target_feature]` (rust-lang/rust#145574). The callers are the `#[target_feature]` walks in
-    // `array_store::vector`, where these blocks are the whole body of the loop step.
-    #[inline]
-    #[target_feature(enable = "sve2")]
-    pub(crate) unsafe fn intersect_store(a: *const u16, b: *const u16, dst: *mut u16) -> usize {
-        let bits = unsafe { match_bits(a, b) };
-        // SAFETY: `bits` is masked to 8 bits, so the index is in range for `COMPRESS`.
-        let control: uint8x16_t = unsafe { vld1q_u8(COMPRESS[bits as usize & 0xff].as_ptr()) };
-        let values: uint16x8_t = unsafe { vld1q_u16(a) };
-        // `TBL` over bytes: the control moves both bytes of each selected halfword.
-        let packed: uint8x16_t =
-            unsafe { vqtbl1q_u8(core::mem::transmute::<uint16x8_t, uint8x16_t>(values), control) };
-        unsafe { vst1q_u16(dst, core::mem::transmute::<uint8x16_t, uint16x8_t>(packed)) };
-        bits.count_ones() as usize
-    }
-
     /// The lanes of `a` whose `found` lane is still clear, packed to the front of `dst`, and how
     /// many were written.
     ///
@@ -394,16 +365,6 @@ mod tests {
         }
 
         #[test]
-        fn intersect_store_agrees_with_the_reference((a, b) in blocks()) {
-            if !have_sve2() { return Ok(()); }
-            let mut dst = [0xFFFFu16; LANES];
-            let written = unsafe { intersect_store(a.as_ptr(), b.as_ptr(), dst.as_mut_ptr()) };
-            let expected = reference_intersect(&a, &b);
-            prop_assert_eq!(written, expected.len());
-            prop_assert_eq!(&dst[..written], &expected[..]);
-        }
-
-        #[test]
         fn unmatched_store_agrees_with_the_reference((a, b) in blocks()) {
             if !have_sve2() { return Ok(()); }
             let found = unsafe { found_or(zero_found_mask(), a.as_ptr(), b.as_ptr()) };
@@ -458,10 +419,13 @@ mod tests {
         let b: [u16; LANES] = [8, 0, 7, 4, 5, 6, 7, 2];
         let bits = unsafe { match_bits(a.as_ptr(), b.as_ptr()) };
         assert_eq!(bits, reference_bits(&a, &b));
-        assert_eq!(bits.count_ones() as usize, unsafe { match_count(a.as_ptr(), b.as_ptr()) });
-        let mut dst = [0u16; LANES];
-        let written = unsafe { intersect_store(a.as_ptr(), b.as_ptr(), dst.as_mut_ptr()) };
-        assert_eq!(&dst[..written], &reference_intersect(&a, &b)[..]);
+        let count = unsafe { match_count(a.as_ptr(), b.as_ptr()) };
+        assert_eq!(bits.count_ones() as usize, count);
+        // The intersection's *values* are no longer produced by an SVE kernel - the writer that
+        // packed them was deleted as unmeasured - so what remains of its claim is that the counter
+        // agrees with the reference intersection, which is the same fact the packed writer used to
+        // check from the other side.
+        assert_eq!(count, reference_intersect(&a, &b).len());
 
         let found = unsafe { found_or(zero_found_mask(), a.as_ptr(), b.as_ptr()) };
         let mut dst = [0u16; LANES];

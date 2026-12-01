@@ -49,6 +49,11 @@ fn level() -> Level {
 
 // a one-pass union algorithm
 pub fn or(lhs: &[u16], rhs: &[u16], visitor: &mut impl BinaryOperationVisitor) {
+    // Attributed like the two gated entry points. `or` has no gate and no SVE2 walk, so nothing else
+    // would ever note it - but it is the campaign's control aspect, and a control the attribution
+    // instrument is deaf to cannot be shown to be the *same code* on both arms rather than the same
+    // name. `the_control_aspect_walks_the_portable_path` is only meaningful because this line is here.
+    note_portable_walk();
     dispatch!(level(), simd => or_impl(simd, lhs, rhs, visitor))
 }
 
@@ -223,11 +228,12 @@ fn and_gate(lhs: &[u16], rhs: &[u16], visitor: &mut impl BinaryOperationVisitor,
             scalar::and(&lhs[LANES * i..], &rhs[LANES * j..], visitor);
             return;
         }
-        // SAFETY: `sve` is the caller's promise that the CPU implements SVE2.
-        note_sve2_writer_walk();
-        let (i, j) = unsafe { and_sve2(lhs, rhs, visitor) };
-        scalar::and(&lhs[LANES * i..], &rhs[LANES * j..], visitor);
-        return;
+        // A visitor that is not a counter falls through to the portable walk. It used to get an SVE2
+        // writer walk here, and that walk is deleted rather than kept behind a heuristic: measured on
+        // the Spark against the branchy baseline it was flat at every size and every overlap, with
+        // the four n>=512 rows at 5% overlap pointing the same way against it in both rounds. A
+        // kernel that measures flat does not get a place in the tree, and it does not get a gate
+        // branch waiting for a better day.
     }
     note_portable_walk();
     dispatch!(level(), simd => and_impl(simd, lhs, rhs, visitor))
@@ -250,65 +256,6 @@ fn and_count_sve2(
     let (i, j, matches) = unsafe { and_count_walk_sve2(lhs, rhs) };
     counter.add_matches(matches);
     Some((i, j))
-}
-
-/// The chunk walk of [`and_impl`] with the SVE2 kernels: one `MATCH` for the all-pairs test and a
-/// swizzle for the compaction, where the portable path spends eight rotates, eight compares, seven
-/// ors and a mask extraction.
-///
-/// Returns the number of whole `lhs` and `rhs` chunks consumed, so the caller can hand the rest to
-/// the scalar path.
-///
-/// # Safety
-///
-/// The CPU must implement SVE2.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "sve2")]
-unsafe fn and_sve2(
-    lhs: &[u16],
-    rhs: &[u16],
-    visitor: &mut impl BinaryOperationVisitor,
-) -> (usize, usize) {
-    let (lhs_chunks, _) = lhs.as_chunks::<LANES>();
-    let (rhs_chunks, _) = rhs.as_chunks::<LANES>();
-
-    let mut i = 0;
-    let mut j = 0;
-    let mut buffer = [0u16; LANES];
-    if let ([lhs_first, ..], [rhs_first, ..]) = (lhs_chunks, rhs_chunks) {
-        let mut lhs_chunk = lhs_first;
-        let mut rhs_chunk = rhs_first;
-        loop {
-            // SAFETY: same SVE2 precondition as the caller's; `buffer` is a whole block.
-            let written = unsafe {
-                aarch64::sve2::intersect_store(
-                    lhs_chunk.as_ptr(),
-                    rhs_chunk.as_ptr(),
-                    buffer.as_mut_ptr(),
-                )
-            };
-            visitor.visit_packed(&buffer, written);
-
-            let a_max = *lhs_chunk.last().unwrap();
-            let b_max = *rhs_chunk.last().unwrap();
-            if a_max <= b_max {
-                i += 1;
-                match lhs_chunks.get(i) {
-                    Some(next) => lhs_chunk = next,
-                    None => break,
-                }
-            }
-            if b_max <= a_max {
-                j += 1;
-                match rhs_chunks.get(j) {
-                    Some(next) => rhs_chunk = next,
-                    None => break,
-                }
-            }
-        }
-    }
-
-    (i, j)
 }
 
 /// The chunk walk behind [`and_count_sve2`]: one `MATCH` plus a `cntp` per block, so no lane is
@@ -1073,8 +1020,9 @@ mod test {
         and_gate(&lhs, &rhs, &mut out, true);
         assert_eq!(
             take_walks(),
-            Walks { sve2_writer: 1, ..Walks::default() },
-            "with the gate open the SVE2 writer walk must be the one that runs"
+            Walks { portable: 1, ..Walks::default() },
+            "with the gate open `and` through a writer takes the portable walk: the SVE2 writer \
+             walk was deleted as unmeasured, so an open gate may not put this call in it"
         );
         assert_eq!(out.into_inner(), want);
 
@@ -1101,12 +1049,73 @@ mod test {
         assert_eq!(out.into_inner(), want);
     }
 
+    /// The control aspect, proven to be the same *code* and not merely the same name.
+    ///
+    /// Every ratio in the campaign's tables is measured against `or`, so the claim has to survive
+    /// the objection "both arms run something called `or`" rather than "both arms run the same
+    /// thing". Three directions, because each one alone leaves a way to lie:
+    ///
+    ///   * `or` notes the portable walk itself, so the instrument can speak about it at all — with
+    ///     no gate and no kernel, nothing else would ever note it, and silence would look like a
+    ///     pass;
+    ///   * with the gate open on a CPU that has SVE2 — the strongest position from which to route
+    ///     it into a kernel — it still records portable and no SVE2 walk;
+    ///   * and the instrument is not simply deaf: the same snapshot, taken the same way, does record
+    ///     the two SVE2 walks that exist. Without that the `(0, 0)` above is unfalsifiable.
+    ///
+    /// What one tree cannot prove is that the HEAD binary reaches this same `or_impl` — that tree
+    /// has no kernels module to route through at all. The PR body makes that half from the two bench
+    /// binaries' symbol tables, which is the only place both arms exist side by side.
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_control_aspect_walks_the_portable_path() {
+        let (lhs, rhs) = ragged_pair();
+        take_walks();
+        let mut out = VecWriter::new(lhs.len() + rhs.len());
+        or(&lhs, &rhs, &mut out);
+        let w = take_walks();
+        assert_eq!(
+            w.portable, 1,
+            "`or` must note exactly the portable walk it dispatches to, or the control is unattributed"
+        );
+        assert!(!out.into_inner().is_empty(), "and the walk must have produced a union");
+
+        #[cfg(target_arch = "aarch64")]
+        if aarch64::have_sve2() {
+            take_walks();
+            let mut out = VecWriter::new(lhs.len() + rhs.len());
+            or(&lhs, &rhs, &mut out);
+            let w = take_walks();
+            assert_eq!(
+                (w.portable, w.sve2_writer, w.sve2_counter),
+                (1, 0, 0),
+                "the control aspect may not reach an SVE2 walk even with the gate open: the arms \
+                 would then differ by code, and every ratio in the table would be a property of the \
+                 dispatch rather than of the kernels"
+            );
+
+            take_walks();
+            let mut counter = CardinalityCounter::new();
+            and_gate(&lhs, &rhs, &mut counter, true);
+            let mut sub_out = VecWriter::new(lhs.len());
+            sub_gate(&lhs, &rhs, &mut sub_out, true);
+            let w = take_walks();
+            assert_eq!(
+                (w.sve2_counter, w.sve2_writer),
+                (1, 1),
+                "the same instrument must still record the SVE2 walks it can see, or `or`'s zeros \
+                 above measure the instrument and not the code"
+            );
+        }
+    }
+
     /// Which walks a degenerate call enters - pinned explicitly, because the agreement proptest
     /// below only reaches these inputs when it happens to draw an empty side. The two early answers
     /// in `sub_gate`'s SVE branch (empty `lhs`, empty `rhs`) return before a walk starts, so nothing
-    /// may claim them, while `and_gate`'s SVE branch always dispatches to a walk and the portable
-    /// branch always notes one. That asymmetry is what the proptest's expectations are written
-    /// against; asserting it here is what stops it being an accident either side discovers late.
+    /// may claim them, while `and_gate`'s SVE branch hands a writer visitor down to the portable
+    /// walk, and the portable branch notes itself whether or not the input is empty. That
+    /// asymmetry is what the proptest's expectations are written against; asserting it here is what
+    /// stops it being an accident either side discovers late.
     #[cfg(feature = "std")]
     #[test]
     fn a_degenerate_call_enters_no_walk() {
@@ -1146,9 +1155,10 @@ mod test {
             let w = take_walks();
             assert_eq!(
                 (w.sve2_writer, w.sve2_counter, w.portable),
-                (1, 0, 0),
-                "`and` has no early answer, so an empty `lhs` still runs the writer walk to zero \
-                 iterations - which is the semantics the proptest's expectation is written against"
+                (0, 0, 1),
+                "an open gate with a writer visitor falls through the counter attempt to the \
+                 portable walk, which notes itself even for an empty `lhs` - the SVE2 writer walk \
+                 that used to claim this call is deleted"
             );
             assert_eq!(out.into_inner(), Vec::<u16>::new());
         }
@@ -1189,7 +1199,11 @@ mod test {
                 let mut sve_out = VecWriter::new(lhs.len());
                 and_gate(&lhs, &rhs, &mut sve_out, true);
                 let w = take_walks();
-                assert_eq!((w.sve2_writer, w.portable), (1, 0), "`and` took the walk it was not told to");
+                // A writer visitor is not a counter, so `and_count_sve2` returns `None` and the call
+                // falls through to the portable walk. Asserting `sve2_writer == 1` here is what the
+                // deleted kernel used to require; asserting `0` is what keeps it deleted, since a
+                // resurrected branch would trip this on an open gate.
+                assert_eq!((w.sve2_writer, w.portable), (0, 1), "`and` took the walk it was not told to");
                 let want_and = portable_out.into_inner();
                 assert_eq!(sve_out.into_inner(), want_and);
                 let mut sve_sub = VecWriter::new(lhs.len());
