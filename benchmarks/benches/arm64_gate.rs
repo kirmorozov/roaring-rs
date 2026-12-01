@@ -30,10 +30,18 @@
 //! factor is then the ratio of two trip counts, which is exact enough (measured separation is asserted
 //! by `tmp/gate-ids.sh`, not assumed from this comment).
 //!
+//! `black_box` comes from `std::hint`, as it does in `lib.rs`, not from `criterion` (whose re-export is
+//! deprecated). It does mean this file inherits `lib.rs`'s known `incompatible_msrv` complaints - the
+//! benchmarks crate declares `rust-version = 1.65` and `std::hint::black_box` stabilised in 1.66 - which is
+//! upstream's own state (67 such complaints on `lib.rs`) and CI does not clippy this crate. Consistency with
+//! the file this one copies beat a locally cleaner lint.
+//!
 //! This file measures nothing about roaring. Its cost is one extra bench target that only builds when
 //! `RIG_BENCH=arm64_gate` asks for it.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use std::hint::black_box;
+
+use criterion::{criterion_group, criterion_main, Criterion};
 
 /// Work proportional to `n`: a real dependency chain the optimizer has to keep.
 #[inline(never)]
