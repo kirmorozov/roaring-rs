@@ -98,6 +98,144 @@ impl ProbeSeq {
     }
 }
 
+/// How many distinct operand pairs a pairwise group rotates through. The same size as `PROBE_POOL` on
+/// purpose: a pool small enough to be memorized is not a fix, it is a smaller fixed vector, and criterion
+/// replays the closure millions of times.
+const PAIR_POOL: usize = 1024;
+
+/// Two array containers whose *relationship* (subset / disjoint / overlapping) is what a group measures.
+struct Pair {
+    a: RoaringBitmap,
+    b: RoaringBitmap,
+}
+
+/// A pool of `PAIR_POOL` distinct operand pairs, drawn in an order the branch predictor cannot learn.
+///
+/// The pairwise groups need this for the same reason `ProbeSeq` exists, and for one extra reason that
+/// matters more here. `is_subset`, `is_disjoint` and `intersection_len` are merge walks whose branches are
+/// functions of the data - which side is smaller at each step, and for the early-exit shapes, how far the
+/// walk runs before it can answer. Criterion replaying *one* fixed pair makes every one of those branches
+/// perfectly predictable after the first pass, which flatters exactly the branchy baseline the kernels are
+/// compared against. For a ship/no-ship verdict that bias is disclosable ("the win is a lower bound"). For
+/// this campaign it is not, because the job is choosing `LINEAR_SEARCH_MAX` / `RANK_LINEAR_MAX` /
+/// `BRANCHLESS_SEARCH_MAX` / `GALLOP_THRESHOLD`: a bias that shifts a ratio also moves the *crossing*, and a
+/// crossing moved by the harness ships the wrong constant.
+///
+/// What rotation deliberately does not change is the shape. Every pair in a pool has the same cardinalities
+/// and the same relationship as the pair it replaces - `a` is still a subset of `b`, still `len/2` of `b`'s
+/// values, still 8 elements in a 4096 container - so a group still measures the same kind of workload.
+/// Rotation changes which elements, not which workload.
+///
+/// The sequence is identical on both arms: the seeds are literals in this file, and the campaign runner
+/// copies this file byte-for-byte onto both trees, so head and opt draw the same pairs in the same order.
+/// Two arms drawing different work would be two experiments, not a comparison.
+struct PairSeq {
+    pairs: Box<[Pair]>,
+    state: u64,
+}
+
+impl PairSeq {
+    /// Builds the pool outside any timed region. `build` is called once per pair with a seeded `Rng`, so
+    /// the pool is reproducible from the seed alone and identical on both arms.
+    fn new(len: usize, seed: u64, build: impl Fn(usize, &mut Rng) -> Pair) -> Self {
+        let mut rng = Rng(seed | 1);
+        let pairs: Vec<Pair> = (0..PAIR_POOL).map(|_| build(len, &mut rng)).collect();
+        assert_eq!(pairs.len(), PAIR_POOL);
+        Self { pairs: pairs.into_boxed_slice(), state: seed.rotate_left(32) | 1 }
+    }
+
+    /// The pairwise loop shared by every two-container group, and by the control row that prices it.
+    /// Exactly one operation per iteration, as the fixed-operand version did: a rotated row and a static
+    /// row have to differ in the rotation and nothing else, or the comparison proves nothing.
+    fn for_each<O>(&mut self, mut f: impl FnMut(&Pair) -> O) -> O {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        // Masked, not `%`, for the same reason as `ProbeSeq::next_key`: the draw must not cost more than
+        // the operation it is feeding.
+        f(&self.pairs[(x as usize) & (PAIR_POOL - 1)])
+    }
+}
+
+/// `k` of `all`, drawn without replacement, returned sorted (an array container needs its input sorted to
+/// stay an array container). Partial Fisher-Yates: only the first `k` slots are touched.
+fn sample(all: &[u16], k: usize, rng: &mut Rng) -> Vec<u16> {
+    let k = k.min(all.len());
+    let mut picks = all.to_vec();
+    for i in 0..k {
+        let j = i + rng.below(all.len() - i);
+        picks.swap(i, j);
+    }
+    picks.truncate(k);
+    picks.sort_unstable();
+    picks
+}
+
+/// Fisher-Yates, for the shapes that need a partition rather than a subset.
+fn shuffle<T>(v: &mut [T], rng: &mut Rng) {
+    for i in (1..v.len()).rev() {
+        let j = rng.below(i + 1);
+        v.swap(i, j);
+    }
+}
+
+/// `a` is a random half of `b`: the even merge, where both cursors advance and the answer is true.
+fn pair_subset_half(len: usize, rng: &mut Rng) -> Pair {
+    let all = values(len);
+    Pair { a: bitmap(&sample(&all, len / 2, rng)), b: bitmap(&all) }
+}
+
+/// `a` is `b` with one value nudged into a gap, so the answer is false. Where the nudge lands is part of
+/// what rotates: the old fixed pair always nudged the *last* element, which pinned the early exit at the
+/// end of the walk - the single most memorizable branch in the file. With the position drawn per pair, the
+/// walk's length is data again, and across the pool it averages out to the middle.
+///
+/// `+ 1` cannot collide: `values` leaves a gap of at least 16 at every length benched here.
+fn pair_subset_false(len: usize, rng: &mut Rng) -> Pair {
+    let all = values(len);
+    let mut a = all.clone();
+    let i = rng.below(a.len());
+    a[i] = a[i].checked_add(1).expect("spread leaves room at the top");
+    Pair { a: bitmap(&a), b: bitmap(&all) }
+}
+
+/// `a` is 8 random elements of `b`: the skewed shape, where galloping or binary search should beat merging.
+fn pair_subset_skewed(len: usize, rng: &mut Rng) -> Pair {
+    let all = values(len);
+    Pair { a: bitmap(&sample(&all, 8, rng)), b: bitmap(&all) }
+}
+
+/// A random partition into two equal halves: disjoint by construction, and `a` and `b` are each other's
+/// complement, which is the `is_disjoint` true case at the same cardinality as the fixed version.
+fn pair_disjoint_true(len: usize, rng: &mut Rng) -> Pair {
+    let mut shuffled = values(len);
+    shuffle(&mut shuffled, rng);
+    let mid = shuffled.len() / 2;
+    Pair { a: bitmap(&shuffled[..mid]), b: bitmap(&shuffled[mid..]) }
+}
+
+/// The same container on both sides, so the first comparison intersects: the `is_disjoint` false case.
+fn pair_disjoint_false(len: usize, rng: &mut Rng) -> Pair {
+    let all = values(len);
+    let a = bitmap(&sample(&all, len / 2, rng));
+    Pair { a: a.clone(), b: a }
+}
+
+/// `a` is a random half of `b`: `intersection_len` where the answer is `len/2`.
+fn pair_overlap_half(len: usize, rng: &mut Rng) -> Pair {
+    let all = values(len);
+    Pair { a: bitmap(&sample(&all, len / 2, rng)), b: bitmap(&all) }
+}
+
+/// `b` is a fixed 1024-element container and `a` is `len` random elements of it: the ratio sweep, where
+/// `intersect` is supposed to hand off from the vectorized merge to the skewed binary search.
+fn pair_overlap_ratio(len: usize, rng: &mut Rng) -> Pair {
+    let all = values(1024);
+    Pair { a: bitmap(&sample(&all, len, rng)), b: bitmap(&all) }
+}
+
 /// A single array container holding `len` values spread evenly over `0..65535`.
 fn spread(len: usize) -> RoaringBitmap {
     bitmap(&values(len))
@@ -210,30 +348,59 @@ fn select(c: &mut Criterion) {
 fn is_subset(c: &mut Criterion) {
     let mut group = c.benchmark_group("array_is_subset");
     for &len in &SIZES {
+        let mut seq = PairSeq::new(len, 0x5AB1_0000 ^ (len as u64) << 32, pair_subset_half);
+        group.bench_function(BenchmarkId::new("half_true", len), |b| {
+            b.iter(|| black_box(seq.for_each(|p| p.a.is_subset(&p.b))))
+        });
+
+        let mut seq = PairSeq::new(len, 0x77C0_0000 ^ (len as u64) << 32, pair_subset_false);
+        group.bench_function(BenchmarkId::new("same_false", len), |b| {
+            b.iter(|| black_box(seq.for_each(|p| p.a.is_subset(&p.b))))
+        });
+    }
+    group.finish();
+
+    // Skewed: a tiny subset searched in a large container, where galloping beats merging. Separate group
+    // name rather than a third shape inside `array_is_subset`, because the lengths it exists at are the
+    // `len >= 64` ones and a shape that only exists for some ids makes a per-length table read as gaps.
+    let mut group = c.benchmark_group("array_subset_skewed");
+    for &len in SIZES.iter().filter(|&&l| l >= 64) {
+        let mut seq = PairSeq::new(len, 0x1357_0000 ^ (len as u64) << 32, pair_subset_skewed);
+        group.bench_function(BenchmarkId::new("true", len), |b| {
+            b.iter(|| black_box(seq.for_each(|p| p.a.is_subset(&p.b))))
+        });
+    }
+    group.finish();
+}
+
+/// The same three shapes as `array_is_subset` / `array_subset_skewed`, with **one fixed pair replayed**
+/// instead of a rotating pool - kept deliberately, not left over from before rotation.
+///
+/// This is the measurement that turns "replaying one pair flatters the branchy baseline" from a claim into a
+/// number. Diff these rows against the rotated ones and you have, in nanoseconds per iteration, what the
+/// predictor was worth to the branchy code: the rotated row is the honest one, and the gap between them is
+/// the size of the bias the harness used to schedule out. Group name deliberately does not extend
+/// `array_is_subset`, so a leg filtered to `array_is_subset` measures the real groups and leaves these.
+fn subset_static(c: &mut Criterion) {
+    let mut group = c.benchmark_group("array_subset_static");
+    for &len in &SIZES {
         let all = values(len);
-        // half of the container: every other value, so the answer is true and the merge is even
         let half = bitmap(all.iter().step_by(2));
         let whole = spread(len);
         group.bench_function(BenchmarkId::new("half_true", len), |b| {
             b.iter(|| black_box(half.is_subset(&whole)))
         });
 
-        // same length, one value moved into a gap: the answer is false, and how fast that is
-        // found is the whole point of the early exit
         let mut broken = all.clone();
         let last = broken.len() - 1;
-        // `+ 1` lands in the gap after the last value: the spread leaves at least 15 free slots
-        // between values at every length benched here, so it is not in `whole`.
         broken[last] = broken[last].checked_add(1).expect("spread leaves room at the top");
         let broken = bitmap(&broken);
         if broken.len() == len as u64 {
-            // Only when the move did not collide with an existing value
             group.bench_function(BenchmarkId::new("same_false", len), |b| {
                 b.iter(|| black_box(broken.is_subset(&whole)))
             });
         }
 
-        // skewed: a tiny subset searched in a large container, where galloping beats merging
         if len >= 64 {
             let small = bitmap(all.iter().step_by(len / 8).take(8));
             group.bench_function(BenchmarkId::new("skewed_true", len), |b| {
@@ -247,15 +414,13 @@ fn is_subset(c: &mut Criterion) {
 fn is_disjoint(c: &mut Criterion) {
     let mut group = c.benchmark_group("array_is_disjoint");
     for &len in &SIZES {
-        let all = values(len);
-        let even = bitmap(all.iter().step_by(2));
-        let odd = bitmap(all.iter().skip(1).step_by(2));
+        let mut seq = PairSeq::new(len, 0xD150_0000 ^ (len as u64) << 32, pair_disjoint_true);
         group.bench_function(BenchmarkId::new("true", len), |b| {
-            b.iter(|| black_box(even.is_disjoint(&odd)))
+            b.iter(|| black_box(seq.for_each(|p| p.a.is_disjoint(&p.b))))
         });
+        let mut seq = PairSeq::new(len, 0xD15F_0000 ^ (len as u64) << 32, pair_disjoint_false);
         group.bench_function(BenchmarkId::new("false", len), |b| {
-            // same values, so the first comparison already intersects
-            b.iter(|| black_box(even.is_disjoint(&even)))
+            b.iter(|| black_box(seq.for_each(|p| p.a.is_disjoint(&p.b))))
         });
     }
     group.finish();
@@ -264,36 +429,58 @@ fn is_disjoint(c: &mut Criterion) {
 fn intersection_len(c: &mut Criterion) {
     let mut group = c.benchmark_group("array_intersection_len");
     for &len in &SIZES {
-        let all = values(len);
-        let even = bitmap(all.iter().step_by(2));
-        let whole = spread(len);
+        let mut seq = PairSeq::new(len, 0x1E75_0000 ^ (len as u64) << 32, pair_overlap_half);
         group.bench_function(BenchmarkId::new("half", len), |b| {
-            b.iter(|| black_box(even.intersection_len(&whole)))
+            b.iter(|| black_box(seq.for_each(|p| p.a.intersection_len(&p.b))))
         });
-        if len >= 64 {
-            // Skewed enough that `intersect` should pick the binary-search path over the merge
-            let small = bitmap(all.iter().step_by(len / 8).take(8));
-            group.bench_function(BenchmarkId::new("skewed", len), |b| {
-                b.iter(|| black_box(small.intersection_len(&whole)))
-            });
-        }
+    }
+    group.finish();
+
+    // Skewed enough that `intersect` should pick the binary-search path over the merge.
+    let mut group = c.benchmark_group("array_intersection_skewed");
+    for &len in SIZES.iter().filter(|&&l| l >= 64) {
+        let mut seq = PairSeq::new(len, 0x53E0_0000 ^ (len as u64) << 32, pair_subset_skewed);
+        group.bench_function(BenchmarkId::new("half", len), |b| {
+            b.iter(|| black_box(seq.for_each(|p| p.a.intersection_len(&p.b))))
+        });
     }
     group.finish();
 }
 
 fn intersect_ratio(c: &mut Criterion) {
-    // Where `intersect` should hand off from the vectorized merge to the skewed binary search.
-    // `large` is fixed and `small` shrinks, so the length ratio crosses `SKEWED_THRESHOLD` (64)
-    // from both sides: below the threshold the merge should win, above it the search should.
+    // Where `intersect` should hand off from the vectorized merge to the skewed binary search. `b` is a
+    // fixed 1024-element container and `a` shrinks, so the length ratio crosses the skewed threshold (64)
+    // from both sides: below it the merge should win, above it the search should.
     let mut group = c.benchmark_group("array_intersect_ratio");
-    let all = values(1024);
-    let large = bitmap(&all);
     for &small_len in &[2usize, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256] {
-        let step = 1024 / small_len;
-        let small = bitmap(all.iter().step_by(step).take(small_len));
+        let mut seq =
+            PairSeq::new(small_len, 0xD410_0000 ^ (small_len as u64) << 32, pair_overlap_ratio);
         // ratio 1024/small_len, i.e. 512 down to 4
         group.bench_function(BenchmarkId::new("1024_vs", small_len), |b| {
-            b.iter(|| black_box(small.intersection_len(&large)))
+            b.iter(|| black_box(seq.for_each(|p| p.a.intersection_len(&p.b))))
+        });
+    }
+    group.finish();
+}
+
+/// The floor for every pairwise row: the identical pool-advance loop with the container operation removed.
+///
+/// A rotated row pays for the xorshift, the masked index and the load of a pair's two `RoaringBitmap`s; a
+/// `is_subset` row is only a measurement of the subset walk if it costs meaningfully more than this, and at
+/// the small end of the sweep it may not. Same argument as `array_control/probes`, for the other kind of
+/// group. The pool is built from the subset-half builder because that is the shape whose rows these price.
+fn pair_control(c: &mut Criterion) {
+    let mut group = c.benchmark_group("array_pair_control");
+    for &len in &SIZES {
+        let mut seq = PairSeq::new(len, 0xC0DE_0000 ^ (len as u64) << 32, pair_subset_half);
+        group.bench_function(BenchmarkId::new("draw", len), |b| {
+            b.iter(|| {
+                seq.for_each(|p| {
+                    // The two container references are consumed, so the draw cannot be optimized away into
+                    // "load two pointers and throw them out" - it has to fetch what a real row would fetch.
+                    black_box(p.a.len() != 0 && p.b.len() != 0)
+                })
+            })
         });
     }
     group.finish();
@@ -367,9 +554,11 @@ criterion_group!(
     rank,
     select,
     is_subset,
+    subset_static,
     is_disjoint,
     intersection_len,
     intersect_ratio,
+    pair_control,
     from_lsb0_bytes,
     next_many,
     iter_for_each,
