@@ -24,3 +24,9 @@ harness = false
 [[bench]]
 name = "arm64_array"
 harness = false
+
+# The id-collision gate for the table loader (see the header of the file). Only compiled when
+# RIG_BENCH=arm64_gate asks for it; it measures nothing about roaring.
+[[bench]]
+name = "arm64_gate"
+harness = false

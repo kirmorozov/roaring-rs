@@ -146,7 +146,7 @@ impl ArrayStore {
 
     #[inline]
     pub fn insert(&mut self, index: u16) -> bool {
-        let loc = search::lower_bound(&self.vec, index);
+        let loc = search::search_lower(&self.vec, index);
         if self.vec.get(loc) == Some(&index) {
             false
         } else {
@@ -160,8 +160,8 @@ impl ArrayStore {
         let end = *range.end();
 
         // Figure out the starting/ending position in the vec.
-        let pos_start = search::lower_bound(&self.vec, start);
-        let pos_end = pos_start + search::upper_bound(&self.vec[pos_start..], end);
+        let pos_start = search::search_lower(&self.vec, start);
+        let pos_end = pos_start + search::search_upper(&self.vec[pos_start..], end);
 
         // Overwrite the range in the middle - there's no need to take
         // into account any existing elements between start and end, as
@@ -197,7 +197,7 @@ impl ArrayStore {
     }
 
     pub fn remove(&mut self, index: u16) -> bool {
-        let loc = search::lower_bound(&self.vec, index);
+        let loc = search::search_lower(&self.vec, index);
         if self.vec.get(loc) == Some(&index) {
             self.vec.remove(loc);
             true
@@ -211,8 +211,8 @@ impl ArrayStore {
         let end = *range.end();
 
         // Figure out the starting/ending position in the vec.
-        let pos_start = search::lower_bound(&self.vec, start);
-        let pos_end = pos_start + search::upper_bound(&self.vec[pos_start..], end);
+        let pos_start = search::search_lower(&self.vec, start);
+        let pos_end = pos_start + search::search_upper(&self.vec[pos_start..], end);
         self.vec.drain(pos_start..pos_end);
         (pos_end - pos_start) as u64
     }
@@ -237,7 +237,7 @@ impl ArrayStore {
         if self.vec.len() < range_count {
             return false;
         }
-        let start_i = search::lower_bound(&self.vec, start);
+        let start_i = search::search_lower(&self.vec, start);
         if self.vec.get(start_i) != Some(&start) {
             return false;
         }
@@ -265,8 +265,8 @@ impl ArrayStore {
         if interval.is_full() {
             return self.len();
         }
-        let start_id = search::lower_bound(&self.vec, interval.start());
-        let end_id = search::upper_bound(&self.vec, interval.end());
+        let start_id = search::search_lower(&self.vec, interval.start());
+        let end_id = search::search_upper(&self.vec, interval.end());
         (end_id.saturating_sub(start_id)) as u64
     }
 

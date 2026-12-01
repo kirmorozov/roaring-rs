@@ -27,6 +27,9 @@ const SIZES: [usize; 14] = [1, 2, 3, 7, 8, 9, 15, 16, 31, 64, 128, 512, 2048, 40
 /// hitting the same branch outcome 100 times in a row.
 const PROBES: usize = 64;
 
+/// Distinct keys each probe group draws from - a power of two so the draw is a mask.
+const PROBE_POOL: usize = 1024;
+
 /// Deterministic PRNG so every variant of every run probes the same keys.
 struct Rng(u64);
 
@@ -42,6 +45,56 @@ impl Rng {
 
     fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
+    }
+}
+
+/// A probe sequence whose *order* the branch predictor cannot learn.
+///
+/// Criterion replays the same closure millions of times, so iterating a fixed 64-key array in a
+/// fixed order turns every compare inside `binary_search` into a perfectly predictable branch after
+/// the first pass. That is not hypothetical: with the fixed order this file measured its own
+/// branchless search kernels as 1.09x-1.30x *slower* than upstream at 7 of 14 sizes, because the one
+/// cost a branchless search removes - mispredicts - had been scheduled out of the measurement by the
+/// benchmark harness rather than by the code. Drawing each key from a larger pool through a xorshift
+/// keeps data-dependent branches data-dependent, which is the case both implementations have to
+/// survive in production.
+///
+/// The draw itself costs something, so `array_control` runs the identical drawing loop with the
+/// container lookup removed: those rows say what the harness costs, and no row elsewhere here should
+/// be read as a kernel cost without subtracting them.
+struct ProbeSeq {
+    pool: Box<[u32]>,
+    state: u64,
+}
+
+impl ProbeSeq {
+    fn new(pool: Vec<u32>, seed: u64) -> Self {
+        assert_eq!(pool.len(), PROBE_POOL);
+        Self { pool: pool.into_boxed_slice(), state: seed | 1 }
+    }
+
+    /// Next key, in an order that cannot be memorized. The pool is `PROBE_POOL` long, a power of two.
+    #[inline(always)]
+    fn next_key(&mut self) -> u32 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        // Masked, not `%`: the draw must not cost more than the lookup it is feeding.
+        self.pool[(x as usize) & (PROBE_POOL - 1)]
+    }
+
+    /// The probe loop shared by every group that measures a single-value lookup, and by the control.
+    /// `f` is the thing under measurement; `black_box` on the key keeps the compare live.
+    fn probe_each(&mut self, f: impl FnMut(u32) -> bool) -> u64 {
+        let mut acc = 0u64;
+        let mut f = f;
+        for _ in 0..PROBES {
+            let k = self.next_key();
+            acc += u64::from(f(black_box(k)));
+        }
+        acc
     }
 }
 
@@ -67,7 +120,7 @@ fn values(len: usize) -> Vec<u16> {
 fn present_keys(len: usize) -> Vec<u32> {
     let v = values(len);
     let mut rng = Rng(0x5EED_1234_ABCD_0001 | (len as u64) << 32);
-    (0..PROBES).map(|_| u32::from(v[rng.below(len)])).collect()
+    (0..PROBE_POOL).map(|_| u32::from(v[rng.below(len)])).collect()
 }
 
 /// Probe keys that are definitely not in the container: one past a value. The spread leaves a gap
@@ -76,25 +129,21 @@ fn present_keys(len: usize) -> Vec<u32> {
 fn absent_keys(len: usize) -> Vec<u32> {
     let v = values(len);
     let mut rng = Rng(0x1234_5678_9ABC_DEF0 | (len as u64) << 32);
-    (0..PROBES).map(|_| u32::from(v[rng.below(len)]) + 1).collect()
+    (0..PROBE_POOL).map(|_| u32::from(v[rng.below(len)]) + 1).collect()
 }
 
 fn control(c: &mut Criterion) {
-    // The instrument's own floor: the identical probe loop with the container lookup taken out.
+    // The instrument's own floor: the identical drawing loop with the container lookup taken out.
     // A `contains` row is only a measurement of the search if it costs meaningfully more than this;
     // where the two agree, the benchmark is measuring its own loop and no kernel change can show up.
     // It also bounds what `select` costs, since that is an indexed load with no search in it.
     let mut group = c.benchmark_group("array_control");
     for &len in &SIZES {
-        let present = present_keys(len);
         group.bench_function(BenchmarkId::new("probes", len), |b| {
-            b.iter(|| {
-                let mut acc = 0u64;
-                for &k in present.iter() {
-                    acc += u64::from(black_box(k) != u32::MAX);
-                }
-                black_box(acc)
-            })
+            // Built here, before `b.iter`, so setup is not timed and nothing has to be moved out of
+            // a closure capture.
+            let mut seq = ProbeSeq::new(present_keys(len), 0xC0FFEE ^ (len as u64) << 32);
+            b.iter(|| black_box(seq.probe_each(|k| k != u32::MAX)))
         });
     }
     group.finish();
@@ -103,27 +152,16 @@ fn control(c: &mut Criterion) {
 fn contains(c: &mut Criterion) {
     let mut group = c.benchmark_group("array_contains");
     for &len in &SIZES {
-        let bitmap = spread(len);
-        let present = present_keys(len);
         group.bench_function(BenchmarkId::new("present", len), |b| {
-            b.iter(|| {
-                let mut acc = 0u64;
-                for &k in present.iter() {
-                    acc += u64::from(bitmap.contains(black_box(k)));
-                }
-                black_box(acc)
-            })
+            let bitmap = spread(len);
+            let mut seq = ProbeSeq::new(present_keys(len), 0xA5A5_0000 ^ (len as u64) << 32);
+            b.iter(|| black_box(seq.probe_each(|k| bitmap.contains(k))))
         });
 
-        let absent = absent_keys(len);
         group.bench_function(BenchmarkId::new("absent", len), |b| {
-            b.iter(|| {
-                let mut acc = 0u64;
-                for &k in absent.iter() {
-                    acc += u64::from(bitmap.contains(black_box(k)));
-                }
-                black_box(acc)
-            })
+            let bitmap = spread(len);
+            let mut seq = ProbeSeq::new(absent_keys(len), 0x5A5A_0000 ^ (len as u64) << 32);
+            b.iter(|| black_box(seq.probe_each(|k| bitmap.contains(k))))
         });
     }
     group.finish();
@@ -132,12 +170,13 @@ fn contains(c: &mut Criterion) {
 fn rank(c: &mut Criterion) {
     let mut group = c.benchmark_group("array_rank");
     for &len in &SIZES {
-        let bitmap = spread(len);
-        let keys = present_keys(len);
         group.bench_function(BenchmarkId::new("rank", len), |b| {
+            let bitmap = spread(len);
+            let mut seq = ProbeSeq::new(present_keys(len), 0x0BAD_0000 ^ (len as u64) << 32);
             b.iter(|| {
                 let mut acc = 0u64;
-                for &k in keys.iter() {
+                for _ in 0..PROBES {
+                    let k = seq.next_key();
                     acc += bitmap.rank(black_box(k));
                 }
                 black_box(acc)

@@ -21,13 +21,42 @@
 //! # The vector-length question
 //!
 //! At the lengths an array container actually holds (up to `ARRAY_LIMIT`, so at most 8 KiB of
-//! L1-resident `u16`s) a linear scan is competitive with a binary search for a long time: the scan
-//! is a chain of independent vector compares at one element per lane, while a binary search pays
-//! one *dependent* load per level. Which one wins is a crossover, not a style choice, so both
-//! exist here and `LINEAR_SEARCH_MAX`/`RANK_LINEAR_MAX` say where the measured crossing is.
+//! L1-resident `u16`s) a linear scan can be competitive with a binary search: the scan is a chain of
+//! independent compares, while a binary search pays one *dependent* load per level. Which one wins is
+//! a crossover, not a style choice, so three shapes exist here and the constants say where the
+//! measured crossings are: a scan below `LINEAR_SEARCH_MAX`/`RANK_LINEAR_MAX`, the branchless search
+//! up to `BRANCHLESS_SEARCH_MAX`, and the standard library's branchy search above it.
+//!
+//! "Can be" is load-bearing. The first version of this module wrote the scan as an ordinary Rust loop
+//! and claimed in this comment that it was a chain of vector compares. Nobody had checked, and the
+//! symptom was that `rank` at 64 elements measured 2.7x *slower* than the six-level binary search it
+//! was meant to replace. Checking meant counting: the library's assembly went from 75 `pcmpeqw` and 30
+//! `popcnt` to 85 and 40 when the two scan kernels were rewritten against `fearless_simd`, ten of each
+//! for the two kernels across the levels x86 instantiates. The loop had been compiling to a scalar
+//! compare-and-branch per element, exactly the thing the comment claimed it was not. Writing it against
+//! `fearless_simd`, the way `super::vector` does, is the version whose vector claim is in the object
+//! file rather than in prose.
 //!
 //! SVE2 kernels for the same operations live beside this module and are reached only through a
 //! runtime check; whatever is not SVE2 stays correct on a CPU with no SVE at all.
+
+use fearless_simd::prelude::*;
+use fearless_simd::{dispatch, u16x8, Level};
+use fearless_simd_macros::simd;
+
+/// The SIMD level to scan at, chosen the way `super::vector` chooses it.
+///
+/// Under `std` this is runtime-detected and cached by `fearless_simd`; without `std` there is nothing
+/// to detect against, so the baseline level is what a `no_std` build can promise. Either way the
+/// scalar path stays correct: the fallback level implements the same traits in plain Rust, so a CPU
+/// with no vector unit at all runs the same code as the baseline build rather than faulting.
+#[inline]
+fn level() -> Level {
+    #[cfg(feature = "std")]
+    return Level::new();
+    #[cfg(not(feature = "std"))]
+    return Level::baseline();
+}
 
 /// Elements at or below this length: `contains` scans the array with independent compares instead
 /// of binary searching it. Measured on the DGX Spark (see the commit that set it); at these lengths
@@ -42,6 +71,24 @@ const LINEAR_SEARCH_MAX: usize = 32;
 /// compare-and-accumulate over the whole array, so it stays ahead of a binary search to a slightly
 /// larger length.
 const RANK_LINEAR_MAX: usize = 64;
+
+/// Elements at or below this length: `contains` and `rank` use this module's branchless binary
+/// search; above it they defer to the standard library's.
+///
+/// This is not a style preference, it is a measured shape. A branchless search replaces "predict the
+/// next compare and run its load early" with "wait for the previous load, then compute the next
+/// address", so it costs one L1 latency per level *whether or not* the predictor would have guessed
+/// right. `slice::binary_search` keeps the branches, and where the predictor can learn the key stream
+/// the loads pipeline: at len 4096 that difference measured 898 ns vs 2845 ns per 64 probes on x86 at a
+/// screening budget, and the same shape showed up in a Spark leg. Neither number is an acceptance
+/// claim; the sweep legs are what settle where the line is. The branchless form is still the right one below this
+/// length because there the mispredicts, not the latency chain, dominate - but "still" needs to be
+/// re-measured, which is what setting this to 0 or to a huge value does in the crossover campaign.
+///
+/// `is_subset`'s skip path keeps using the branchless kernels unconditionally: there the search runs
+/// once per element of the short side, so its cost is buried in the merge and the shapes below do not
+/// apply to it.
+const BRANCHLESS_SEARCH_MAX: usize = 128;
 
 /// If one side is more than this many times longer than the other, `is_subset`/`is_disjoint` binary
 /// search the short side's elements in the long one (skipping along it) instead of merging through
@@ -117,28 +164,110 @@ pub(crate) fn upper_bound(array: &[u16], key: u16) -> usize {
     }
 }
 
+/// The same boundary as [`lower_bound`], from the standard library's branchy search.
+///
+/// `Err(i)` is the insertion point, which is exactly the first index whose value is >= `key`, so both
+/// arms of the match are the same value.
+#[inline]
+fn lower_bound_std(array: &[u16], key: u16) -> usize {
+    match array.binary_search(&key) {
+        Ok(i) | Err(i) => i,
+    }
+}
+
+/// The same boundary as [`upper_bound`], from the standard library's branchy search.
+///
+/// A container holds no duplicates, so the first index above `key` is the insertion point plus one
+/// when `key` is present.
+#[inline]
+fn upper_bound_std(array: &[u16], key: u16) -> usize {
+    let index = lower_bound_std(array, key);
+    index + usize::from(array.get(index) == Some(&key))
+}
+
+/// The first index of `array` whose value is >= `key`, by whichever search shape [`BRANCHLESS_SEARCH_MAX`]
+/// says is cheaper at this length. This, not [`lower_bound`], is what the container call sites use.
+#[inline]
+pub(crate) fn search_lower(array: &[u16], key: u16) -> usize {
+    if array.len() <= BRANCHLESS_SEARCH_MAX {
+        lower_bound(array, key)
+    } else {
+        lower_bound_std(array, key)
+    }
+}
+
+/// As [`search_lower`], for the exclusive boundary.
+#[inline]
+pub(crate) fn search_upper(array: &[u16], key: u16) -> usize {
+    if array.len() <= BRANCHLESS_SEARCH_MAX {
+        upper_bound(array, key)
+    } else {
+        upper_bound_std(array, key)
+    }
+}
+
 /// Whether `key` occurs in `array`, by scanning.
 ///
-/// `|` rather than `||`: every comparison is independent, so LLVM emits vector compares and a
-/// reduction instead of a chain of conditional branches. Bailing out early is exactly what this
-/// avoids.
-#[inline(always)]
-fn any_eq(array: &[u16], key: u16) -> bool {
-    let mut found = false;
-    for &value in array {
-        found |= value == key;
+/// Dispatched like the rest of this module's vector code: one `Level` lookup, then the generic body
+/// compiled for that level's target features. See [`any_eq_impl`] for why the loop is written as lane
+/// compares feeding an accumulator rather than as a Rust-level `||`.
+#[inline]
+pub(crate) fn any_eq(array: &[u16], key: u16) -> bool {
+    dispatch!(level(), simd => any_eq_impl(simd, array, key))
+}
+
+/// Whether `key` occurs in `array`, scanning eight elements at a time.
+///
+/// `|` rather than `||`, in both the vector and the tail loop: every comparison is independent, so
+/// this is eight lane compares and one test per iteration instead of a chain of conditional branches.
+/// Bailing out early on the first match is exactly what this avoids, and at the lengths this is used at
+/// (`<= LINEAR_SEARCH_MAX`) the early exit would be mispredicted more often than it pays.
+///
+/// This used to be a plain `for &value in array { found |= value == key }`, which looked like the
+/// vectorized scan this comment described and was not one: the scan kernels contributed no `pcmpeqw`
+/// and no `popcnt` to the library until they were written against `fearless_simd` (see the module doc
+/// for the counting). A comment claiming "the scan is a couple of vector compares" is not evidence that
+/// it is one.
+#[simd]
+fn any_eq_impl<S: Simd>(simd: S, array: &[u16], key: u16) -> bool {
+    let keyv = u16x8::splat(simd, key);
+    let (chunks, remainder) = array.as_chunks::<8>();
+    let mut found = 0u64;
+    for chunk in chunks {
+        found |= u16x8::from_slice(simd, chunk).simd_eq(keyv).to_bitmask();
     }
-    found
+    if found != 0 {
+        return true;
+    }
+    // Fewer than eight left: a lane compare against a splat would need masking, and seven scalar
+    // compares are cheaper than the mask.
+    remainder.contains(&key)
 }
 
 /// How many elements of `array` are <= `key`, by scanning and accumulating.
-#[inline(always)]
-fn count_le(array: &[u16], key: u16) -> usize {
+#[inline]
+pub(crate) fn count_le(array: &[u16], key: u16) -> usize {
+    dispatch!(level(), simd => count_le_impl(simd, array, key))
+}
+
+/// As [`count_le`], eight elements at a time.
+///
+/// Population count of the lane mask, per vector: `simd_le` gives the mask, `to_bitmask` gives its bits
+/// in one instruction on the levels that matter, and `count_ones` is a single instruction wherever
+/// `POPCNT`/`CNT` exists. Same reason as [`any_eq_impl`] for not writing this as a Rust-level loop.
+#[simd]
+fn count_le_impl<S: Simd>(simd: S, array: &[u16], key: u16) -> usize {
+    let keyv = u16x8::splat(simd, key);
+    let (chunks, remainder) = array.as_chunks::<8>();
     let mut count = 0usize;
-    for &value in array {
-        count += (value <= key) as usize;
+    for chunk in chunks {
+        // `& 0xff`: `to_bitmask` is wide enough for the widest mask type on every level, so the lanes
+        // above this vector's eight are defined to be zero rather than guaranteed to be, and counting
+        // them would count garbage. vector.rs narrows the same way.
+        let mask = u16x8::from_slice(simd, chunk).simd_le(keyv).to_bitmask();
+        count += (mask & 0xff).count_ones() as usize;
     }
-    count
+    count + remainder.iter().filter(|&&value| value <= key).count()
 }
 
 /// Whether `key` is in the sorted `array`.
@@ -147,7 +276,7 @@ pub(crate) fn contains(array: &[u16], key: u16) -> bool {
     if array.len() <= LINEAR_SEARCH_MAX {
         return any_eq(array, key);
     }
-    let index = lower_bound(array, key);
+    let index = search_lower(array, key);
     // `index` can be `array.len()`; `get` keeps this a compare rather than a panic path.
     matches!(array.get(index), Some(&value) if value == key)
 }
@@ -158,7 +287,7 @@ pub(crate) fn rank(array: &[u16], key: u16) -> u64 {
     if array.len() <= RANK_LINEAR_MAX {
         return count_le(array, key) as u64;
     }
-    upper_bound(array, key) as u64
+    search_upper(array, key) as u64
 }
 
 /// Whether every element of the sorted `lhs` is in the sorted `rhs`.
@@ -299,6 +428,12 @@ pub(crate) fn lower_bounds(array: &[u16], targets: [u16; 4]) -> [usize; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The no_std build has no prelude `Vec`; the tests build arrays and expected values with it, so the
+    // import is spelled the way `vector.rs`'s tests spell it. Without it, `cargo clippy -p roaring
+    // --all-targets --no-default-features` - which CI runs - fails to compile this module, while the
+    // lib-only check the same flags appear to pass.
+    use alloc::vec;
+    use alloc::vec::Vec;
     use proptest::collection::btree_set;
     use proptest::prelude::*;
 
@@ -338,7 +473,7 @@ mod tests {
         if array.len() < range_count {
             return false;
         }
-        let start_i = lower_bound(array, start);
+        let start_i = search_lower(array, start);
         if array.get(start_i) != Some(&start) {
             return false;
         }
@@ -350,8 +485,8 @@ mod tests {
     }
 
     fn interval_len_via_kernels(array: &[u16], start: u16, end: u16) -> usize {
-        let start_id = lower_bound(array, start);
-        let end_id = upper_bound(array, end);
+        let start_id = search_lower(array, start);
+        let end_id = search_upper(array, end);
         end_id.saturating_sub(start_id)
     }
 
@@ -364,7 +499,9 @@ mod tests {
     /// kernel is most likely to be wrong are the ones where it stops being used.
     fn interesting_lengths() -> Vec<usize> {
         let mut lens = vec![0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127];
-        for &threshold in &[LINEAR_SEARCH_MAX, RANK_LINEAR_MAX, GALLOP_THRESHOLD] {
+        for &threshold in
+            &[LINEAR_SEARCH_MAX, RANK_LINEAR_MAX, GALLOP_THRESHOLD, BRANCHLESS_SEARCH_MAX]
+        {
             for delta in 0..3usize {
                 lens.extend(threshold.saturating_sub(delta)..=threshold + delta);
             }
@@ -581,6 +718,11 @@ mod tests {
             prop_assert_eq!(rank(&array, key), rank_reference(&array, key));
             prop_assert_eq!(lower_bound(&array, key), lower_bound_reference(&array, key));
             prop_assert_eq!(upper_bound(&array, key), upper_bound_reference(&array, key));
+            // The policy wrappers, which may substitute the standard library's search above
+            // BRANCHLESS_SEARCH_MAX, must return the same boundary as the kernels they replace. This
+            // is the only test here whose arrays reach past the threshold.
+            prop_assert_eq!(search_lower(&array, key), lower_bound_reference(&array, key));
+            prop_assert_eq!(search_upper(&array, key), upper_bound_reference(&array, key));
         }
 
         #[test]
