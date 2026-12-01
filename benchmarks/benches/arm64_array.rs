@@ -365,6 +365,67 @@ fn contains(c: &mut Criterion) {
     group.finish();
 }
 
+/// Lengths that exist only to place the scan/search crossing, and nothing else.
+///
+/// Why a group of its own instead of more entries in `SIZES`: the crossing round 1 measured sits strictly
+/// *between* the two lengths this file has (`array_contains` scans 4x better than the search at 128 and 2.5x
+/// worse at 512; `array_rank` is 0.45x at 128 and 4.4x at 512). Every candidate constant in `(128, 512]`
+/// therefore selects the same code at every length in `SIZES` - the bench physically cannot tell 192 from 448,
+/// so no amount of re-running places the threshold. A constant chosen that way is a preference wearing a
+/// measurement. These seven lengths are the points that straddle it.
+///
+/// They are a separate group rather than extra `SIZES` entries because cost is not free: `SIZES` multiplies
+/// across every group, including the 135 acceptance rows, so buying six points on one curve would make every
+/// future leg ~50 % longer. As a group they cost their own ids and nothing else, they are filterable apart
+/// (`array_threshold` is not a substring of any other group, and no other group's filter matches them), and
+/// they stay out of the acceptance set.
+const THRESHOLD_SIZES: [usize; 7] = [160, 192, 224, 256, 320, 384, 448];
+
+/// The threshold curve itself: `contains` and `rank` at lengths where scan and search are close.
+///
+/// Read it as a pair of legs, not one: `scan0` (never scan) against `scanhuge` (always scan) at the same
+/// lengths. Where the ratio crosses 1.0 is the length at which the two policies trade places, and that
+/// length is what `LINEAR_SEARCH_MAX` / `RANK_LINEAR_MAX` should encode. Comparing either leg to the
+/// committed configuration would not work: at these lengths the committed constant *is* one of the two
+/// policies, so one side of that comparison is a no-op row.
+///
+/// Shapes are the same three the real groups use - a present key, an absent key, and `rank` - because the
+/// absent case is the one that walks the whole container before it can answer, and that is where a scan's
+/// cost per element is charged in full.
+fn threshold_curve(c: &mut Criterion) {
+    // Same guard as the pool ladder: a leg that measures a curve whose shape builders drifted would place a
+    // threshold from numbers nothing validates. Cheap here (a handful of asserts) and it runs before sampling.
+    check_pool_policy();
+    let mut group = c.benchmark_group("array_threshold");
+    for &len in &THRESHOLD_SIZES {
+        group.bench_function(BenchmarkId::new("contains_present", len), |b| {
+            let bitmap = spread(len);
+            let mut seq = ProbeSeq::new(present_keys(len), 0x7E40_0000 ^ (len as u64) << 32);
+            b.iter(|| black_box(seq.probe_each(|k| bitmap.contains(k))))
+        });
+
+        group.bench_function(BenchmarkId::new("contains_absent", len), |b| {
+            let bitmap = spread(len);
+            let mut seq = ProbeSeq::new(absent_keys(len), 0x0E74_0000 ^ (len as u64) << 32);
+            b.iter(|| black_box(seq.probe_each(|k| bitmap.contains(k))))
+        });
+
+        group.bench_function(BenchmarkId::new("rank", len), |b| {
+            let bitmap = spread(len);
+            let mut seq = ProbeSeq::new(present_keys(len), 0x4A17_0000 ^ (len as u64) << 32);
+            b.iter(|| {
+                let mut acc = 0u64;
+                for _ in 0..PROBES {
+                    let k = seq.next_key();
+                    acc += bitmap.rank(black_box(k));
+                }
+                black_box(acc)
+            })
+        });
+    }
+    group.finish();
+}
+
 fn rank(c: &mut Criterion) {
     let mut group = c.benchmark_group("array_rank");
     for &len in &SIZES {
@@ -682,6 +743,7 @@ criterion_group!(
     control,
     contains,
     rank,
+    threshold_curve,
     select,
     is_subset,
     subset_pool,
