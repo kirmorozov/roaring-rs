@@ -75,3 +75,31 @@ enabled, the best available SIMD instruction set is detected at runtime on x86 a
 by the target features enabled at compile time (e.g. with `-C target-cpu=native`).
 
 [fearless_simd]: https://docs.rs/fearless_simd
+
+### Arm64 / SVE2
+
+The arm64 machines this work targets are SVE2 parts with a 128-bit vector length: the NVIDIA DGX Spark
+and AWS Graviton4 / Graviton5. `fearless_simd` has no SVE backend, so where an SVE2 kernel exists for
+an operation it is hand-written and selected at runtime by `std::arch::is_aarch64_feature_detected!("sve2")`.
+When that check fails — a Graviton2, or any CPU without SVE2 — the portable NEON and scalar paths run
+instead, so nothing here requires SVE. Under `no_std`, where runtime detection is not available, the
+path is fixed at compile time by the enabled target features.
+
+[docs/ARM64.md](./docs/ARM64.md) covers the hardware, the build variants, the SVE-in-stable-Rust traps
+and how measurements are taken, and it labels every number with its provenance. Two of its points
+belong here because they change how a number should be read. Performance is measured on the DGX Spark
+(Cortex-X925, SVE2 at VL=128) and not in CI, and the Graviton4/5 figures are *expected*, not measured —
+same ISA tier and vector length, never benchmarked there. And the three flag settings a measurement is
+taken at — `-C target-cpu=generic`, `-C target-cpu=native`, and
+`-C target-cpu=generic -C target-feature=+sve2` — are a diagnostic axis into what the compiler can
+already do, not three results to compare: `generic` is the portable floor, `native` is the ceiling of
+LLVM's own work rather than the goal, and `+sve2` exists to exercise SVE2 codegen where no
+hand-written kernel is involved.
+
+Correctness on SVE2 is covered on the Spark and, independently, by CI on a Neoverse-N2 runner (also
+SVE2 at VL=128). The case no machine we can reach provides — a CPU with no SVE at all — is covered by a
+CI step that runs the release suite under qemu with SVE hidden from the guest, under only a `-cpu`
+model the step's own probe accepts as SVE-free. What that still does not give you is a machine without
+SVE: the qemu run is emulation on a runner that has it, at the job's default flags and default
+features. So "the portable path must work everywhere" stays a design rule, held by review and by tests
+that compare each kernel against its scalar reference at every length.
