@@ -11,6 +11,12 @@
 //! resident by construction (4096 u16 = 8 KiB), so a difference here is instructions per element,
 //! not memory bandwidth.
 //!
+//! That sentence needs one qualification, and `POOL_BUDGET` is what keeps it true. A single container is
+//! cache-resident, but a pairwise group rotates through *many* operand pairs so that its branches stay
+//! data-dependent (see `PairSeq`), and unbounded rotation at `len = 4096` is a 12 MB working set - a
+//! memory-system benchmark with a subset test painted on it. The pool is therefore sized from its own
+//! footprint, and `array_subset_pool` measures the ladder that choice rests on rather than asserting it.
+//!
 //! Run through the Spark rig with:
 //!   spark-bench.sh <worktree> native arm64_array
 
@@ -98,10 +104,32 @@ impl ProbeSeq {
     }
 }
 
-/// How many distinct operand pairs a pairwise group rotates through. The same size as `PROBE_POOL` on
-/// purpose: a pool small enough to be memorized is not a fix, it is a smaller fixed vector, and criterion
-/// replays the closure millions of times.
+/// Upper bound on how many distinct operand pairs a pairwise group rotates through.
+///
+/// It is an upper bound and not the value, because "as many distinct operands as possible" is the wrong
+/// target once the pool outgrows the cache. A 1024-pair pool at `len = 4096` is ~12 MB of containers, and
+/// then the row stops measuring the branch predictor and starts measuring DRAM: rotated `half_true/4096`
+/// measured 19.2 us against 1.6 us for the same walk on one pair, while `array_pair_control/draw/4096` -
+/// the same pool advance with the operation removed - costs 3.7 ns. 9.4 ns per merge step is a cold cache,
+/// not a mispredict. So the pool is sized from the pool's own footprint (`POOL_BUDGET`), which keeps this
+/// file's opening claim - a container here is cache-resident by construction, so a difference is
+/// instructions per element and not memory bandwidth - true of the *operands* and not just of one container.
 const PAIR_POOL: usize = 1024;
+
+/// How much container data a pairwise group is allowed to cycle through, in bytes. Sized to stay inside the
+/// Spark's per-core L2 (and inside a typical Graviton's), so every draw hits something the previous draw
+/// warmed. Below `len ≈ 512` this does not bind and the pool is the full `PAIR_POOL`.
+const POOL_BUDGET: usize = 512 * 1024;
+
+/// Never rotate through fewer than this many pairs, however big they are. Sixty-four is the floor because
+/// the point of rotation is to defeat a branch predictor, and a pool small enough to be memorized is not a
+/// fix - it is a smaller fixed vector. `array_subset_pool` measures where that line actually is.
+const MIN_PAIRS: usize = 64;
+
+/// How many pairs each ladder arm rotates through. `1` is the fixed-operand control (what this file did
+/// before rotation existed), and the ladder exists so "64 is enough to defeat the predictor, the rest of
+/// the gap was cache" is a row in a table instead of a sentence in a comment.
+const POOL_LADDER: [usize; 4] = [1, 16, 64, 1024];
 
 /// Two array containers whose *relationship* (subset / disjoint / overlapping) is what a group measures.
 struct Pair {
@@ -109,7 +137,7 @@ struct Pair {
     b: RoaringBitmap,
 }
 
-/// A pool of `PAIR_POOL` distinct operand pairs, drawn in an order the branch predictor cannot learn.
+/// A pool of distinct operand pairs, drawn in an order the branch predictor cannot learn.
 ///
 /// The pairwise groups need this for the same reason `ProbeSeq` exists, and for one extra reason that
 /// matters more here. `is_subset`, `is_disjoint` and `intersection_len` are merge walks whose branches are
@@ -135,12 +163,32 @@ struct PairSeq {
 }
 
 impl PairSeq {
-    /// Builds the pool outside any timed region. `build` is called once per pair with a seeded `Rng`, so
-    /// the pool is reproducible from the seed alone and identical on both arms.
+    /// Builds the pool outside any timed region, sized by its own footprint. `build` is called once per
+    /// pair with a seeded `Rng`, so the pool is reproducible from the seed alone and identical on both arms.
     fn new(len: usize, seed: u64, build: impl Fn(usize, &mut Rng) -> Pair) -> Self {
+        // The size comes from a real pair's real storage, not from a guess about the shape: `sample` can
+        // produce run containers as easily as array ones, and a hardcoded bytes-per-element would quietly
+        // let the pool grow past the budget for the shapes it did not think about.
+        let probe = build(len, &mut Rng(seed | 1));
+        let bytes = probe.a.serialized_size() + probe.b.serialized_size();
+        Self::with_pool(len, seed, pairs_for(bytes), build)
+    }
+
+    /// The ladder's entry point: exactly `pool` pairs, whatever the budget says. Only the instrument group
+    /// uses this - a real group that pinned its own pool size would be re-introducing the defect `new` fixes.
+    fn with_pool(
+        len: usize,
+        seed: u64,
+        pool: usize,
+        build: impl Fn(usize, &mut Rng) -> Pair,
+    ) -> Self {
+        assert!(
+            pool.is_power_of_two(),
+            "pool {pool} must be a power of two: the draw masks, it does not divide"
+        );
         let mut rng = Rng(seed | 1);
-        let pairs: Vec<Pair> = (0..PAIR_POOL).map(|_| build(len, &mut rng)).collect();
-        assert_eq!(pairs.len(), PAIR_POOL);
+        let pairs: Vec<Pair> = (0..pool).map(|_| build(len, &mut rng)).collect();
+        assert_eq!(pairs.len(), pool);
         Self { pairs: pairs.into_boxed_slice(), state: seed.rotate_left(32) | 1 }
     }
 
@@ -155,8 +203,20 @@ impl PairSeq {
         self.state = x;
         // Masked, not `%`, for the same reason as `ProbeSeq::next_key`: the draw must not cost more than
         // the operation it is feeding.
-        f(&self.pairs[(x as usize) & (PAIR_POOL - 1)])
+        f(&self.pairs[(x as usize) & (self.pairs.len() - 1)])
     }
+}
+
+/// How many pairs fit the residency budget, rounded down to a power of two and floored at `MIN_PAIRS`.
+fn pairs_for(pair_bytes: usize) -> usize {
+    let want = (POOL_BUDGET / pair_bytes.max(1)).clamp(MIN_PAIRS, PAIR_POOL);
+    // Floor to a power of two, not ceiling: the draw masks, it does not divide. `next_power_of_two()/2`
+    // halves the exact powers of two on the way (`128 -> 64`), which is how a "smart" sizing rule silently
+    // cuts every pool in half; the identity case has to be spelled out.
+    let floor = if want.is_power_of_two() { want } else { want.next_power_of_two() / 2 };
+    // ...and then lift back off the floor. Both clamps are deliberate, and both are the kind of clamp that
+    // turns a residency rule into a fixed vector if someone gets it the wrong way round.
+    floor.max(MIN_PAIRS)
 }
 
 /// `k` of `all`, drawn without replacement, returned sorted (an array container needs its input sorted to
@@ -381,34 +441,104 @@ fn is_subset(c: &mut Criterion) {
 /// predictor was worth to the branchy code: the rotated row is the honest one, and the gap between them is
 /// the size of the bias the harness used to schedule out. Group name deliberately does not extend
 /// `array_is_subset`, so a leg filtered to `array_is_subset` measures the real groups and leaves these.
-fn subset_static(c: &mut Criterion) {
-    let mut group = c.benchmark_group("array_subset_static");
-    for &len in &SIZES {
-        let all = values(len);
-        let half = bitmap(all.iter().step_by(2));
-        let whole = spread(len);
-        group.bench_function(BenchmarkId::new("half_true", len), |b| {
-            b.iter(|| black_box(half.is_subset(&whole)))
-        });
-
-        let mut broken = all.clone();
-        let last = broken.len() - 1;
-        broken[last] = broken[last].checked_add(1).expect("spread leaves room at the top");
-        let broken = bitmap(&broken);
-        if broken.len() == len as u64 {
-            group.bench_function(BenchmarkId::new("same_false", len), |b| {
-                b.iter(|| black_box(broken.is_subset(&whole)))
-            });
-        }
-
-        if len >= 64 {
-            let small = bitmap(all.iter().step_by(len / 8).take(8));
-            group.bench_function(BenchmarkId::new("skewed_true", len), |b| {
-                b.iter(|| black_box(small.is_subset(&whole)))
+/// The same shape as `array_is_subset/half_true`, replayed at four pool sizes.
+///
+/// This group exists because a claim about the harness has to be a row, not a caption. Rotation was added
+/// because criterion replays a closure millions of times and one fixed pair makes every branch of a merge
+/// walk perfectly predictable, which flatters the branchy baseline. That is true as far as it goes, and the
+/// first version of this file overstated what it justified: with 1024 pairs at `len = 4096` the rotated row
+/// measured 19.2 us against 1.6 us for the same walk on one pair, while the pool advance on its own
+/// (`array_pair_control/draw/4096`) costs 3.7 ns. The extra 12x was the pool - ~12 MB of containers, so every
+/// iteration walked a cold slice - and a row dominated by cache misses can move a *crossing*, which is what
+/// this campaign is for.
+///
+/// So the ladder measures the two effects separately. `n1` is the fixed-operand control, built by the **same
+/// builder** as the rotated rows and drawn from the same seed: the only difference between `half_true_n1` and
+/// the real group is how many distinct pairs it cycles through. If `n16`, `n64` and `n1024` agree inside their
+/// spreads while `n1` differs, the predictor needed 64 and the rest was memory - which is what `pairs_for`
+/// assumes. If instead `n1024` keeps getting slower, rotation itself is costing residency and the budget has
+/// to come down, not my estimate of what the predictor needs.
+///
+/// Group names deliberately do not extend `array_is_subset`, and `array_subset_fixed` is not a prefix of it
+/// either: a leg filtered to the real groups measures the real groups and leaves the instrument behind.
+fn subset_pool(c: &mut Criterion) {
+    check_pool_policy();
+    let mut group = c.benchmark_group("array_subset_pool");
+    for &n in &POOL_LADDER {
+        for &len in &SIZES {
+            // Seed differs per (shape, len, pool) but is a literal, so both arms of every comparison build the
+            // identical pool. The pool size here is *declared*, not policy-derived: the ladder's whole point is
+            // to hold pool size as the one independent variable.
+            let seed = 0x5AB1_0000 ^ (len as u64) << 32 ^ (n as u64) << 48;
+            let mut seq = PairSeq::with_pool(len, seed, n, pair_subset_half);
+            group.bench_function(BenchmarkId::new(format!("half_true_n{n}"), len), |b| {
+                b.iter(|| black_box(seq.for_each(|p| p.a.is_subset(&p.b))))
             });
         }
     }
     group.finish();
+
+    // The early-exit shape's fixed control, at the lengths where the exit has somewhere to land. This shape
+    // does not need the full ladder: its rotated-vs-fixed gap is about where in the walk the broken element
+    // sits (an average of half the walk versus a fixed walk to the end), which is the effect rotation was
+    // added for and which 64 pairs already average out. The even-merge walk above is where residency bites.
+    let mut group = c.benchmark_group("array_subset_fixed");
+    for &len in SIZES.iter().filter(|&&l| l >= 64) {
+        let mut seq =
+            PairSeq::with_pool(len, 0x77C0_0000 ^ (len as u64) << 32, 1, pair_subset_false);
+        group.bench_function(BenchmarkId::new("same_false_n1", len), |b| {
+            b.iter(|| black_box(seq.for_each(|p| p.a.is_subset(&p.b))))
+        });
+    }
+    group.finish();
+}
+
+/// The pool policy is arithmetic, so it is tested as arithmetic. `cargo test -p benchmarks --benches` is a CI
+/// line, which is what makes this a gate rather than a comment: a pool that quietly halved, or that grew past
+/// the budget for a shape this file did not think about, fails a build instead of moving a ratio by 12x.
+#[test]
+fn pool_policy_stays_inside_its_budget_and_stays_maskable() {
+    check_pool_policy();
+}
+
+/// The checks, in a function the benches call too. A `#[test]` in a `harness = false` bench target is not
+/// run by `cargo test --benches` (cargo builds the target and lets its own `main` answer for it), so the
+/// gate that actually protects a leg is the one that runs while the groups are being built: a pool policy
+/// that has drifted panics before the first sample is taken, which costs a build and not a 20-minute leg
+/// whose rows all measure the wrong working set.
+fn check_pool_policy() {
+    // Exact powers of two must survive: `next_power_of_two()/2` on its own turns 128 into 64, and nothing
+    // else in the file would ever notice.
+    assert_eq!(pairs_for(POOL_BUDGET / 128), 128);
+    assert_eq!(pairs_for(POOL_BUDGET / 256), 256);
+    // A big pair (the 4096-element subset shape is ~12 KB) lands on the floor, not on 32.
+    assert_eq!(pairs_for(12 * 1024), MIN_PAIRS);
+    // A tiny pair clamps to the ceiling.
+    assert_eq!(pairs_for(4), PAIR_POOL);
+    for n in [MIN_PAIRS, 128, 256, PAIR_POOL] {
+        assert_eq!(pairs_for(POOL_BUDGET / n), n, "exact sizes must round-trip");
+    }
+    // And the two ends of the clamp, spelled out: `pairs_for` has a floor, so it can never return 1 - the
+    // fixed-operand control gets its single pair from `PairSeq::with_pool`, which declares the size instead
+    // of asking the policy for it. Conflating the two is how a control silently becomes a rotated row.
+    assert_eq!(pairs_for(POOL_BUDGET), MIN_PAIRS);
+    assert_eq!(pairs_for(1), PAIR_POOL);
+    // The invariants every consumer assumes: power of two (the draw masks), and inside the budget.
+    for bytes in [1usize, 7, 512, 4096, 12 * 1024, 64 * 1024, 1 << 20] {
+        let p = pairs_for(bytes);
+        assert!(p.is_power_of_two(), "pairs_for({bytes}) = {p} is not maskable");
+        assert!(
+            (MIN_PAIRS..=PAIR_POOL).contains(&p),
+            "pairs_for({bytes}) = {p} escapes its bounds"
+        );
+        assert!(
+            p * bytes <= POOL_BUDGET || p == MIN_PAIRS,
+            "pairs_for({bytes}) = {p} breaks the residency budget without hitting the floor"
+        );
+    }
+    for n in POOL_LADDER {
+        assert!(n.is_power_of_two() && n <= PAIR_POOL, "ladder arm {n} is not a legal pool size");
+    }
 }
 
 fn is_disjoint(c: &mut Criterion) {
@@ -554,7 +684,7 @@ criterion_group!(
     rank,
     select,
     is_subset,
-    subset_static,
+    subset_pool,
     is_disjoint,
     intersection_len,
     intersect_ratio,
