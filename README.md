@@ -97,8 +97,8 @@ LLVM's own work rather than the goal, and `+sve2` exists to exercise SVE2 codege
 hand-written kernel is involved.
 
 Correctness on SVE2 is covered on the Spark and, independently, by CI on a Neoverse-N2 runner (also
-SVE2 at VL=128). The case no arm64 runner in the fleet can give — a CPU without any SVE — is covered by
-a CI step that runs the release suite under qemu with SVE hidden from the guest, under only a `-cpu`
+SVE2 at VL=128). The case no machine we can reach provides — a CPU with no SVE at all — is covered by a
+CI step that runs the release suite under qemu with SVE hidden from the guest, under only a `-cpu`
 model the step's own probe accepts as SVE-free. What that still does not give you is a machine without
 SVE: the qemu run is emulation on a runner that has it, at the job's default flags and default
 features. So "the portable path must work everywhere" stays a design rule, held by review and by tests
