@@ -59,14 +59,19 @@ Consequences, written as rules because they decide whether a kernel ships:
   mask/blend/or. A kernel that cannot name which of those it is using should not be written — LLVM
   already gets the rest.
 - **SVE2 correctness is covered by two independent SVE2 machines**: our Spark, and the aarch64 CI job
-  added by this project, whose GitHub runner is a **Neoverse-N2, CPU part `0xd49`, at VL=128**
-  (`PR_SVE_GET_VL` = 16 bytes) reporting `sve sve2 svei8mm svebf16 i8mm bf16` — the same ISA tier and
-  vector length as the targets, on a different microarchitecture. Two caveats on that, both from the
-  same log read. `svepmull` is **absent** on the runner while the Spark has it, so a kernel that
-  reaches for `svepmull` is not covered by CI and must not be the path a test happens to exercise.
-  And the runner pool is GitHub's to change, not ours: **"must pass with no SVE at all" stays a design
-  rule** even though today's runner has SVE2 — that is why the fallback bullet above is a rule and not
-  a formality. That job is correctness coverage only; CI timings are never numbers (section 4).
+  added by this project, whose GitHub runner is a **Neoverse-N2, CPU part `0xd49`, at VL=128** — the
+  job prints `SVE vector length = 16 bytes (128 bits)` and a `Flags` line carrying
+  `sve … sve2 sveaes svebitperm svesha3 svesm4 … svei8mm svebf16 i8mm bf16`, which is the same ISA tier
+  and vector length as the targets on a different microarchitecture. Two caveats on that, both from
+  that one log read (job `aarch64 (SVE2, stable)` of run 46597966115, 2026-12-01). `svepmull` is
+  **absent** on the runner — it is not in `Flags`, and the job's probe prints `AT_HWCAP2 = 0x73f7`,
+  whose bit 3 (`SVEPMULL`) is clear — while the Spark has it, so a kernel that reaches for `svepmull`
+  is not covered by CI and must not be the path a test happens to exercise. And the runner pool is
+  GitHub's to change, not ours: **"must pass with no SVE at all" stays a design rule** even though
+  today's runner has SVE2 — that is why the fallback bullet above is a rule and not a formality. The
+  same job does now run the suite with SVE hidden from the guest under qemu (section 2), which
+  narrows what review has to hold on its own; it is emulation on an SVE-capable runner, not a third
+  machine. Either way that job is correctness coverage only; CI timings are never numbers (section 4).
 
 **Why hand-write SVE at all.** The SIMD layer this crate uses, `fearless_simd`, has no SVE backend,
 and it does no runtime detection on non-x86 — its NEON compress goes through a swizzle table. That is
@@ -105,10 +110,51 @@ already have this?" before writing a single instruction.
 compiler-generated SVE2 on top of the generic baseline, so you can separate "the ISA has the
 instruction I wanted" from "my hand kernel used it well".
 
-Related measurement facts about CI, so nobody re-adds a job that does nothing: this crate's CI
-already builds every leg with `-C target-cpu=native`, and on GitHub's arm64 pool a *separate*
-`native` leg was proven by its own log to be a no-op (the pool's `native` is the pool's default), so
-it was dropped. Observed in the fork's CI logs, 2026-11-29.
+### What CI actually builds, so nobody re-adds a leg that does nothing
+
+Everything below describes `.github/workflows/test.yml` as it stands on `main` at `e1722e7`
+(2026-11-30), and every quote is a job-log line from run 46597966115 (2026-12-01). This is the part of
+the file that changes most often: re-read the workflow before repeating any of it, and if you quote
+CI, say which state of it you read.
+
+- The x86 jobs (`build`, `test`, `fuzz`) build with `RUSTFLAGS: "-C target-cpu=native -C opt-level=3"`
+  and `miri` with `-C target-cpu=native`. The `aarch64` job does **not** build every leg with
+  `native`: its job default is `-C target-cpu=generic -C opt-level=3`, and it runs the suite at three
+  flag settings — that `generic` default, `-C target-cpu=native`, and
+  `-C target-cpu=generic -C target-feature=+sve2` — because on the default leg it has to be the
+  runtime dispatch, not the build flags, that picks a kernel. An earlier version of this file claimed
+  CI "already builds every leg with `-C target-cpu=native`": that is the x86 jobs only, and the
+  sentence is gone.
+- On GitHub's arm64 pool, `native` is **not** the pool's default, so a `native` leg there is not a
+  no-op and none was ever dropped. Every aarch64 run checked, 2026-11-29 through 2026-12-01, prints
+  `rustc derives 35 target features from this runner's CPU`, with `target_feature="sve2"` among them,
+  and the legs' own tier probes disagree in exactly the way two different builds must:
+  `generic (job default flags): cfg!(target_feature = "sve2") = false` against
+  `native leg: cfg!(target_feature = "sve2") = true`, both with
+  `is_aarch64_feature_detected!("sve2") = true`. The "proven a no-op, so it was dropped" story came
+  from a log line printed by a tier probe that ignored `RUSTFLAGS` — plain `rustc` does, and
+  `f7329c2` fixed it — so that probe reported the job's default flags for all three legs and made
+  `native` look identical to `generic`. It is the same failure as a check that cannot fail: it could
+  only ever print one answer. The native leg has been in the job since the commit that added the job
+  (`176e41c`) and is on `main` today.
+- The job also carries the correctness case no machine in the fleet can produce: a step installs
+  `qemu-user-static` and runs the default-feature release suite with SVE hidden from the guest, under
+  the first `-cpu` spec whose own probe passes a guard requiring no SVE in either HWCAP register, the
+  runtime detector itself false, `PR_SVE_GET_VL` negative, and NEON still present. Observed on the
+  runner: qemu 8.2.2, `mechanism chosen by guard A from this runner's answers: -cpu cortex-a53`, and
+  `forced-fallback suite: cpu=cortex-a53 binaries=37/37 tests=600 failed_binaries=0 no_result=0`. The
+  guard's refusal direction fires too: `-cpu max,sve=off` clears the AT_HWCAP SVE bit and makes
+  `prctl_sve_get_vl=-22`, but prints `AT_HWCAP2=0x180000477fff sve2_bit=1`, and the log says
+  `guard A: REFUSE` — a dispatch reading that `AT_HWCAP2` bit would believe an SVE the kernel then
+  refuses to enable, which is the `SIGILL` this leg exists to catch. Scope, from the step's own
+  comment: stable, default features, the job's generic flags — not the `--no-default-features` half,
+  not debug, not the benchmarks crate. It is emulation on an SVE-capable runner, so it strengthens the
+  fallback's evidence without ever running on a core that lacks SVE.
+- Counts quoted from CI are **jobs, not tests**: a green PR run against today's `main` shows 16 checks,
+  which are 16 jobs (4 × `build`, 8 × `test`, 2 × `aarch64`, plus `miri` and `fuzz`). For a denominator
+  to compare them against: the default-feature release suite is the `binaries=37/37 tests=600` above —
+  600 tests sit behind a single one of those 16 numbers. And CI timings are never numbers at all
+  (section 4).
 
 ## 3. Hand-written SVE in stable Rust — the traps
 
@@ -128,14 +174,18 @@ where the hours go:
 
 | bucket | meaning | examples |
 |---|---|---|
-| **assembles** | usable as written | `cnt z0.d, p0/m, z0.d`, `cntp`, `uaddv`, `match`/`nmatch` on `.b`/`.h`, `ldff1d`, `whilelt`, `incp`/`decp`, `ptest` |
+| **assembles** | usable as written | `cnt z0.d, p0/m, z0.d`, `cntp`, `uaddv` + `fmov`, `match`/`nmatch` on `.h`, `ldff1d`, `whilelt`, `incp`/`decp`, `compact` on `.d` |
 | **assembles, but does not mean what it looks like** | the danger zone: it passes the assembler, passes review, and is wrong at run time | predicated `st1h` does not compact; `rdvl <Xd>, #<imm>` multiplies; `CNT*.T <Xd>, #<imm>` is a predicate-constrained count |
-| **rejected** | will not assemble in LLVM, `as`, or both | `addv`, `uaddlv`, `pmov`, `smov`, `COMPACT` for `.b`/`.h`, and the predicate-domain forms of `pfalse`/`orr`/`not` |
+| **rejected** | will not assemble in LLVM, `as`, or both | `addv`, `uaddlv`, `pmov`, `smov`, `COMPACT` for `.b`/`.h`, the predicate-domain forms of `pfalse`/`orr`/`not`, and **`ptest`** — every probe of it fails with *invalid predicate register*, in `asm!` with and without `-C target-feature=+sve2`, and in GNU `as` |
 
 The middle row is the one to internalise: `addv` failing loudly is a five-minute annoyance, `st1h`
 succeeding quietly is the afternoon. When you pick an instruction, check which row it is in before you
 build on it, and never promote something from the middle row to the first on the strength of it
-assembling.
+assembling. `ptest` earned its place in the third row by having been in the first one: it fails every
+probe in the spelling matrix this section was built from, on all three of `asm!` without flags, `asm!`
+with `-C target-feature=+sve2`, and GNU `as`. What the fleet uses instead of a `ptest`-style early
+exit is `cmpne p2.d, p1/z, z0.d, #0` plus `b.none` — which is **not** in that matrix, so assemble it
+yourself before you build on it rather than taking this sentence as its proof.
 
 ### Intrinsics and the named `z`/`p` register types are unstable
 
@@ -216,12 +266,13 @@ reference for every length**, mirroring the existing house pattern in
 and proptests that say the vector path and the scalar path agree). A per-length
 `0..300`-style comparison is cheap and it is the thing that catches a bad stride.
 
-### `match` / `nmatch` are byte and halfword only
+### `match` / `nmatch`: halfwords are measured, bytes are not
 
 ```asm
 match  p0.h, p1/z, z0.h, z1.h      // assembles
 nmatch p0.h, p1/z, z0.h, z1.h      // assembles
-match  p0.s, p1/z, z0.s, z1.s      // does not exist; same for .d
+match  p0.b, p1/z, z0.b, z1.b      // the ISA's other form: never assembled in this project
+match  p0.s, p1/z, z0.s, z1.s      // rejected, "invalid predicate register"; same for .d
 ```
 
 Worth knowing why `.h` is the useful one: **`MATCH` is 128-bit segment based** — each active lane of
@@ -303,9 +354,16 @@ which is the part that transfers.
   as a Spark-only result. This is the precise limit on "the Spark is a Graviton proxy".
 - **Never use CI timings as numbers.** CI is correctness coverage (see section 1), nothing else.
 - Serialise benchmark jobs machine-wide (a `flock` on a single lock) rather than letting them overlap,
-  and let the rig's load guard refuse a run on a busy box — here it refuses above load 6, and there is
-  an override (`RIG_NO_GUARD`). Do not use the override for a number you intend to publish, and quote
-  the `load=` line the guard printed alongside any table you publish.
+  and let the rig's load guard refuse a run on a busy box. It refuses at a load **bar**, and the bar is
+  the rig's own setting rather than a fact about the box: `RIG_MAX_LOAD`, 3.0 at the time of writing,
+  with the reading taken after the run judged at bar + 1 (your own criterion thread is about 1.0 of
+  `loadavg` here) and the worst reading taken *during* the run at 2× the bar, because that is the only
+  one that can see a co-tenant that arrived mid-measurement. The bench box idles near 2.0 with a
+  permanently running root-owned co-tenant, so 3.0 leaves about 1.0 of headroom and nobody lowers the
+  bar to make a leg passable — a bar no measurement can satisfy is a refusal machine, not rigour.
+  There is an override (`RIG_NO_GUARD=1`); it is for bring-up and a row measured under it is never
+  quotable. Quote the stamp line the rig printed — `load=`/`load_pre=`/`peak=` and the boot id —
+  alongside any table you publish.
 
 ### criterion 0.8 traps
 
@@ -328,8 +386,9 @@ which is the part that transfers.
   `contains` are the cheap non-dataset ones. The dataset benches need the real-roaring-datasets
   archives; `ROARINGRS_BENCH_OFFLINE=true` reads them from `benchmarks/real-roaring-datasets/` instead
   of fetching them.
-- `perf` may be unusable (on our box, `perf_event_paranoid=2` with no sudo). Use timings plus
-  `rustc --emit=asm` and `objdump` for codegen checks rather than PMU counters.
+- `perf` may be unusable: on our bench box unprivileged PMU access is refused and there is no sudo to
+  change it. Use timings plus `rustc --emit=asm` and `objdump` for codegen checks rather than chasing
+  PMU counters.
 
 ### Reference table: the `generic` → `native` gap
 
@@ -355,8 +414,9 @@ The numbers still owed, so that nobody mistakes them for settled facts:
 
 - `TODO(measure)` the `+sve2` column of this table (only `generic` and `native` have been run).
 - `TODO(measure)` the container-scale micro-bench baseline that kernel decisions are supposed to come
-  from — it does not exist yet, which is exactly what the first rule above is pointing at. It is
-  assigned as the kernels work's first task, a new `benchmarks/benches/container_scale.rs` with its own
+  from. The bench file itself exists now — `benchmarks/benches/container_scale.rs`, on the draft branch
+  `bench/container-scale` (fork PR #8) — but no table taken from it is published here, so the rule it
+  exists to serve still has no measurement behind it. It is the kernels work's bench, with its own
   `[[bench]]` entry; do not add a competing one.
 - `TODO(measure)` a reproduction of this table twice, per the repeatability rule above.
 - `TODO(measure)` each candidate improvement: `MATCH`-based membership replacing the
@@ -373,6 +433,6 @@ it is the first thing to check if a wider-VL part ever turns up.
 
 **Who fills these in.** A `TODO(measure)` is filled by the worker who owns that kernel, from a rig run,
 with the load line the rig printed attached — never by whoever is editing the document next. A number
-without its `load=` line is not a number. The first item to land is the container-scale micro-bench
-baseline the first rule above depends on; until it exists, every kernel decision is being taken
-without its measurement.
+without its `load=` line is not a number. The first item to land is a table from the container-scale
+micro-bench the first rule above depends on; until one is published here, every kernel decision is
+being taken without its measurement.
