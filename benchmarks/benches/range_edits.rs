@@ -18,8 +18,17 @@
 //! cargo bench -p benchmarks --bench range_edits
 //! ```
 
-use criterion::{black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
 use roaring::RoaringBitmap;
+// `std::hint::black_box`, not `criterion::black_box`: criterion 0.8 deprecates its own version, and
+// `benchmarks/benches/lib.rs` on main already uses the std one, so this matches the file a reviewer
+// compares against rather than the crate that happens to drive the harness. Measured legs used the
+// deprecated spelling; criterion's is a wrapper that calls this one (src/lib.rs:164-166), so the
+// transfer is claimed only where a confirmation pair reproduces the ratios, and the bench file's md5 is
+// recorded per campaign so the two spellings can never end up in one table. (Placement after `roaring`
+// is rustfmt's: `cargo fmt --all -- --check` is a CI gate, and the first version of this comment put
+// the import above it and failed that gate locally, which is the only reason it was caught.)
+use std::hint::black_box;
 
 /// Values per container when a container is full.
 const CONTAINER_LEN: u32 = 1 << 16;
