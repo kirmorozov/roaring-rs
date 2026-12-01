@@ -20,7 +20,7 @@ under `tmp/` are untracked working files, not commits.
 | `roaring-super-deputy` | opencode2 | Stands in for the super while the super is unavailable (a usage limit, a crash, or the owner's word), and acts only while the super does not — there is never a second supervisor. Answers workers following the super's recorded rulings, unblocks queued work, re-binds the super's Orca run. Makes no git or GitHub writes, no local builds that compete with workers, and no owner-level decisions: those become open questions for the owner. | Nothing in git. While acting, its rulings go into `tmp/out/roaring-super/state.md`; at hand-back it writes `tmp/out/roaring-super/deputy-inflight.md`. Its own scripts live under `tmp/roaring-super-deputy-*` — it reads and uses the super's tooling, it never edits it. |
 | `roaring-git-keeper` | opencode2 | CI/CD — including the `aarch64` job in `.github/workflows/test.yml` — mergeability of branches against `main`, commits and pushes outside PR branches, CI/CD setup and releases. Merges PRs that are marked ready and green and carry the super's written sign-off; never merges a draft; never opens a PR against upstream (the owner's alone). | `.github/workflows/*` and `docs/COMMITTING.md` — the one file in `docs/` the doc-keeper does not own. Both are on `main` (fork PR #1, merged 2026-11-30). |
 | `roaring-doc-keeper` | opencode2 | Keeps the documentation current as the work happens, including the measured-vs-expected labelling of every performance claim. A claim it cannot point at a log, a file or a rig run for is cut, not softened. | `README.md`, everything in `docs/` except `docs/COMMITTING.md` |
-| `roaring-worker-kernels-sve` | opencode2 | Hand-written SVE2 `asm!` kernels (K0–K4): `MATCH`-based membership (the `matrix_cmp_u16` equivalent of x86 `PCMPISTRM`), the predicated-store compress for the array containers, vectorised popcount, their supporting loops, and the container-scale micro-bench kernel decisions are supposed to come from. | `roaring/src/bitmap/store/aarch64.rs` (new), `roaring/src/bitmap/store/array_store/vector.rs`, `roaring/src/bitmap/store/array_store/visitor.rs`, its own `[[bench]]` lines in `benchmarks/Cargo.toml`, `benchmarks/benches/container_scale.rs` (new) |
+| `roaring-worker-kernels-sve` | opencode2 | Hand-written SVE2 `asm!` kernels (K0–K4): `MATCH`-based membership (the `matrix_cmp_u16` equivalent of x86 `PCMPISTRM`), the predicated-store compress for the array containers, vectorised popcount, their supporting loops, and the container-scale micro-bench kernel decisions are supposed to come from. | `roaring/src/bitmap/store/aarch64.rs` (new), `roaring/src/bitmap/store/array_store/vector.rs`, `roaring/src/bitmap/store/array_store/visitor.rs`, its own `mod` lines in `roaring/src/bitmap/store/mod.rs`, its own `[[bench]]` lines in `benchmarks/Cargo.toml`, `benchmarks/benches/container_scale.rs` (new) |
 | `roaring-rs-bitmap-ops` | opencode2 | Bitmap-container operations (B0–B5): cardinality/rank/select popcount reduces, the 1024×`u64` and/or/xor/and-not loops, `insert_range`/`remove_range` shapes LLVM vectorises at `generic`, streaming accesses. | `roaring/src/bitmap/store/bitmap_store.rs`, `roaring/src/bitmap/store/bitmap_store/sve.rs` (new), `benchmarks/benches/arm64_bitmap.rs` (new), `benchmarks/benches/range_edits.rs` (new), its own `[[bench]]` lines in `benchmarks/Cargo.toml` |
 | `roaring-rs-array-ops` | opencode2 | Array-container operations (A1–A5): `contains`, `is_subset`, `intersect_with`, `select`, branchless search and the SVE gather side, replacing scalar `partition_point`. | `roaring/src/bitmap/store/array_store/mod.rs`, `roaring/src/bitmap/store/array_store/scalar.rs`, `roaring/src/bitmap/store/array_store/search.rs` (new), `benchmarks/benches/arm64_array.rs` (new), `benchmarks/benches/arm64_gate.rs` (new), its own `[[bench]]` lines in `benchmarks/Cargo.toml` |
 
@@ -43,20 +43,32 @@ Two things the table cannot say, and a worker should not have to guess:
 Orca worktrees under `~/orca/workspaces/roaring-rs/`, branches as of 2026-12-01 (a worktree is named
 after the agent, so the path is the reliable way to find a checkout — this fleet has written the
 project prefix as both `roaring` and `roaring-rs`, and `docs/COMMITTING.md` uses the `roaring-rs-*`
-spelling):
+spelling). Branch and PR columns are `git branch --show-current` in each worktree plus
+`gh pr list --repo kirmorozov/roaring-rs --state all`:
 
-| Worktree | Branch(es) | PR |
+| Worktree | Branch | PR |
 |---|---|---|
-| `improve-for-arm64` (main checkout) | the super's and the deputy's working tree; also holds the rig in `tmp/rig/` | — |
-| `roaring-rs-git-keeper` | `ci/*` — `ci/aarch64` and `ci/qemu-forced-fallback` are merged | #1, #7 (merged) |
+| `improve-for-arm64` (main checkout) | `kirmorozov/improve-for-arm64` (local only, not on `origin`); the super's and the deputy's working tree, and it holds the rig in `tmp/rig/` | — |
+| `roaring-rs-git-keeper` | `ci/qemu-forced-fallback`, merged as #7; its `ci/*` work is #1 and #7 | #1, #7 (merged) |
 | `roaring-rs-doc-keeper` | `docs/arm64` | #2 (draft) |
-| `roaring-worker-kernels-sve` | `arm64/sve-kernels`; `bench/container-scale` | #6, #8 (drafts) |
-| `roaring-rs-bitmap-ops` | `arm64/bitmap-ops`; `perf/remove-range-fold` | #9 (draft) |
+| `roaring-worker-kernels-sve` | `arm64/sve-kernels` | #6 (draft) |
+| — (no worktree has it checked out; the branch is on `origin`) | `bench/container-scale` | #8 (draft) |
+| `roaring-rs-bitmap-ops` | `arm64/bitmap-ops` | not opened yet |
+| `roaring-rs-bitmap-ops-pra` (same role, second worktree for a second branch) | `perf/remove-range-fold` | #9 (draft) |
 | `roaring-rs-array-ops` | `arm64/array-ops` | not opened yet |
 
-As of 2026-12-01 no two of those branches touch the same file except `benchmarks/Cargo.toml`, which
-every worker edits in its own lines. `git status` in a worktree showing `tmp/` is normal and is not a
-hint to stage it.
+Merged so far: #1 (`ci/aarch64`, the job plus `docs/COMMITTING.md`), #3 and #5 (both `docs/COMMITTING.md`
+corrections), #7 (`ci/qemu-forced-fallback`, the qemu leg). #4, which would have added a `/tmp/` line to
+`.gitignore`, was closed unmerged — see the owner ruling under *No scaffolding in git* below. Every PR in
+this fork shows the same GitHub author, so the PR list cannot tell you which role opened one; the
+worktree path and branch can, which is why the table above is keyed on them.
+
+Four of the five open worker branches edit `benchmarks/Cargo.toml`, each staying inside its own `[[bench]]`
+lines; the shared harness files (`benchmarks/benches/lib.rs`, `benchmarks/benches/datasets/mod.rs`) are
+touched by none of them, which is that rule working as intended. The one source file two branches both
+edit is `roaring/src/bitmap/store/bitmap_store.rs`, on `arm64/bitmap-ops` and `perf/remove-range-fold`.
+Same owner, so no worker is blocked, but those two branches have to be sequenced and rebased against each
+other before both land. `git status` in a worktree showing `tmp/` is normal and is not a hint to stage it.
 
 ## Ownership rules
 

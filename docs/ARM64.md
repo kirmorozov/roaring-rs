@@ -358,9 +358,12 @@ which is the part that transfers.
   the rig's own setting rather than a fact about the box: `RIG_MAX_LOAD`, 3.0 at the time of writing,
   with the reading taken after the run judged at bar + 1 (your own criterion thread is about 1.0 of
   `loadavg` here) and the worst reading taken *during* the run at 2× the bar, because that is the only
-  one that can see a co-tenant that arrived mid-measurement. The bench box idles near 2.0 with a
-  permanently running root-owned co-tenant, so 3.0 leaves about 1.0 of headroom and nobody lowers the
-  bar to make a leg passable — a bar no measurement can satisfy is a refusal machine, not rigour.
+  one that can see a co-tenant that arrived mid-measurement. Those three bars come from this box's own
+  history rather than from theory: good legs have landed at `load=` 1.30-2.69 and bad ones at 4.6-6.9,
+  the box idles near 2.4, and its usual co-tenant is somebody else's vLLM job, so the rig waits out a
+  burst instead of stepping over it (`tmp/rig/rig.sh`, the comments around the load guard). Nobody
+  lowers the bar to make a leg passable, and a bar tighter than the measuring thread's own cost kills
+  good legs box-wide: a bar no measurement can satisfy is a refusal machine, not rigour.
   There is an override (`RIG_NO_GUARD=1`); it is for bring-up and a row measured under it is never
   quotable. Quote the stamp line the rig printed — `load=`/`load_pre=`/`peak=` and the boot id —
   alongside any table you publish.
