@@ -3,7 +3,7 @@
 How a change gets from a worktree to `main` in this repo. Not general git advice: the rules below
 are the ones that keep five agents working on one crate without stepping on each other.
 
-This file belongs to `roaring-rs-git-keeper`. Anyone else who wants a rule changed sends it by
+This file belongs to `roaring-git-keeper`. Anyone else who wants a rule changed sends it by
 mail or drops a draft in `tmp/out/<their-agent>/`; they do not edit it.
 
 ## Remotes and who merges what
@@ -24,9 +24,14 @@ mail or drops a draft in `tmp/out/<their-agent>/`; they do not edit it.
 | Branch | Owner | Contains |
 | --- | --- | --- |
 | `arm64/<topic>` | one code author | arch-gated optimisation work, e.g. `arm64/sve-kernels`, `arm64/bitmap-ops`, `arm64/array-ops` |
-| `docs/<topic>` | `roaring-rs-doc-keeper` | `README.md` and `docs/` |
-| `ci/<topic>` | `roaring-rs-git-keeper` | `.github/workflows/*` and this file |
+| `bench/<topic>` | one code author | the new-file benchmark the exception in "What never enters git" allows, e.g. `bench/container-scale` |
+| `docs/<topic>` | `roaring-doc-keeper` | `README.md` and `docs/` |
+| `ci/<topic>` | `roaring-git-keeper` | `.github/workflows/*` and this file |
 | `main` | the owner, plus accepted work | upstream plus what has been merged under "Merging" below |
+
+Roles are named `roaring-<role>`. `roaring-rs-*` is a **worktree directory** name, correct on disk and
+wrong in prose: `roaring-rs-git-keeper` is a real directory and not a role. `docs/TEAM.md` carries the
+"Worktree on disk" column that keeps the two apart.
 
 Name a branch after the work, not the person. One author per branch: the author creates it, rebases
 it onto `main`, pushes it and opens and updates its own pull request (`gh pr create --draft`).
@@ -174,6 +179,39 @@ Then, and only then:
   neighbouring lines, with neither side changing what the other wrote. The git-keeper resolves
   those, keeps both sides exactly as written, runs the project checks, pushes to the PR branch and
   tells the author.
+- **Merge with a merge commit: never squash, never rebase-merge.** The three conditions above are
+  evidence about *the branch as it was pushed* - CI ran on `headRefOid` and the body's table was
+  measured on that commit. Squash and rebase-merge both write a fresh SHA that CI never ran, so the
+  commit that lands on `main` is one nobody tested, and the merge-commit body this section closes with
+  has nowhere to live. Squashing also collapses an author's separate measured commits into one, which
+  makes "which commit produced this number" unanswerable afterwards.
+- **Prove "clean" with a real three-way merge, not with an API field.** `mergeable` and
+  `mergeStateStatus` from `gh pr view --json mergeable,mergeStateStatus` are GitHub's cached verdict,
+  and a branch that is a strict descendant of `main` merges by fast-forward, so it reads CLEAN whatever
+  it contains. Run the merge without touching a worktree:
+
+  ```sh
+  git merge-tree --write-tree --no-messages origin/main origin/<branch>; echo $?   # 0 clean, 1 conflict
+  ```
+
+  It has been watched failing, on branches that are in this repo, so the control is reproducible and
+  not an assertion:
+
+  ```sh
+  git merge-tree --write-tree --no-messages origin/main origin/bench/container-scale; echo $?                 # 0, a real merge: 8 behind / 2 ahead
+  git merge-tree --write-tree --no-messages origin/docs/arm64 origin/bench/container-scale; echo $?           # 0, two candidates queued together
+  git merge-tree --write-tree --no-messages origin/perf/remove-range-fold origin/arm64/bitmap-ops; echo $?    # 1, both edit bitmap_store.rs
+  ```
+
+  The third line is the one that pays. Those two branches both edit
+  `roaring/src/bitmap/store/bitmap_store.rs`, and the command returns `1` with the conflicted stages
+  listed. A prescribed check whose failure mode nobody has demonstrated is the failure mode this repo
+  keeps hitting, so the check ships with its control attached.
+
+  If `git merge-base` says `main` is the branch point, report *"ahead of main, nothing behind -
+  fast-forward"* and not *"no conflicts"*, which is a claim about a merge that never happened. When two
+  PRs are queued to land together, run the merge that does exist: candidate against candidate, the
+  second line above.
 
 Everything else - the same lines changed differently, logic or tests that would have to change,
 vendored or copied files, or any doubt at all - goes back to the author to update the branch.
