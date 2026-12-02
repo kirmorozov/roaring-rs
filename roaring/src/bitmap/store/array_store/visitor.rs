@@ -1,4 +1,7 @@
 use crate::bitmap::store::array_store::vector::count_set_lanes;
+
+#[cfg(target_arch = "aarch64")]
+use crate::bitmap::store::array_store::vector::LANES;
 use fearless_simd::{mask16x8, prelude::*, u16x8};
 use fearless_simd_macros::simd;
 
@@ -16,6 +19,29 @@ pub trait BinaryOperationVisitor {
     fn visit_vector<S: Simd>(&mut self, value: u16x8<S>, mask: mask16x8<S>);
     fn visit_scalar(&mut self, value: u16);
     fn visit_slice(&mut self, values: &[u16]);
+
+    /// Append the first `len` values of a block that a kernel packed to the front.
+    ///
+    /// The SVE2 kernels in `store::aarch64` compact a whole block at once with a swizzle, so all
+    /// of `values` has been written and only the prefix chosen by `len` is meaningful. The default
+    /// is the obvious subslice; [`VecWriter`] overrides it with the same store-everything-then-
+    /// truncate idiom `visit_vector` uses, which keeps the append a single vector store instead of
+    /// a variable-length copy.
+    #[cfg(target_arch = "aarch64")]
+    fn visit_packed(&mut self, values: &[u16; LANES], len: usize) {
+        self.visit_slice(&values[..len]);
+    }
+
+    /// The visitor a hand-written kernel can serve better than a materialized mask.
+    ///
+    /// The SVE2 kernel for a count keeps the membership predicate in a predicate register and
+    /// counts it where `MATCH` produces it (a `cntp`), which is not possible once the result has
+    /// to become a `mask16x8`; the vectorized entry points ask for that visitor instead of walking
+    /// blocks and handing over masks. `None` - the default - keeps the portable path.
+    #[cfg(target_arch = "aarch64")]
+    fn as_counter(&mut self) -> Option<&mut CardinalityCounter> {
+        None
+    }
 }
 
 /// A simple visitor that stores the computation result to a Vec
@@ -69,6 +95,14 @@ impl BinaryOperationVisitor for VecWriter {
     fn visit_slice(&mut self, values: &[u16]) {
         self.vec.extend_from_slice(values);
     }
+
+    #[cfg(target_arch = "aarch64")]
+    fn visit_packed(&mut self, values: &[u16; LANES], len: usize) {
+        // The same idiom as `visit_vector`: a whole vector is written and then the tail is
+        // dropped, which compiles to an unaligned vector store rather than a variable-length copy.
+        self.vec.extend_from_slice(values);
+        self.vec.truncate(self.vec.len() - (LANES - len));
+    }
 }
 
 pub struct CardinalityCounter {
@@ -96,5 +130,18 @@ impl BinaryOperationVisitor for CardinalityCounter {
 
     fn visit_slice(&mut self, values: &[u16]) {
         self.count += values.len();
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn as_counter(&mut self) -> Option<&mut CardinalityCounter> {
+        Some(self)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl CardinalityCounter {
+    /// Count `n` matched values without materializing them.
+    pub(crate) fn add_matches(&mut self, n: usize) {
+        self.count += n;
     }
 }

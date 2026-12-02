@@ -1,3 +1,5 @@
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
 mod array_store;
 mod bitmap_store;
 mod interval_store;
