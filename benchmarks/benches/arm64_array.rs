@@ -554,6 +554,47 @@ fn subset_pool(c: &mut Criterion) {
     group.finish();
 }
 
+/// The `intersection_len/half` shape at four pool sizes: the residency question for the merge that counts
+/// rather than exits.
+///
+/// `array_subset_pool` answers this for `is_subset`; it does not answer it here, and the two shapes fail
+/// differently - `is_subset` can stop early on a mismatch, `intersection_len` cannot, so the counting walk
+/// touches every element of both containers. This group exists because one row of an early screening series
+/// (round 1, per-leg box dirs) reported `half/4096` at 2.044x - a loss - against a patch that won everywhere
+/// else in the group, and the two explanations for that (working-set residency vs a code path the patch changes)
+/// had opposite consequences for whether the kernel ships at all.
+///
+/// The ladder answered it, and the answer is residency, confined to the arm the committed policy never enters.
+/// At `len=4096` the four arms read 1.008 / 1.001 / 1.001 / **1.877** (`intpool-{head,opt}-r5`, opt/head): flat
+/// at the fixed-operand, 16-pair and policy arms, and 1.877x only at the unbounded 1024-pair arm, which is 16 MB
+/// of distinct operand pairs. `pairs_for()` sizes the shipped pool from the pool's own footprint (`POOL_BUDGET`
+/// 512 KiB, floored at `MIN_PAIRS`), so at this length the policy rotates 64 pairs ~ 1 MB - the arm that reads
+/// 1.001. Head slows in the 16 MB arm too (1181 to 2571 ns) but the patch slows more (1190 to 4826), which is
+/// what it looks like when instruction count stops being the variable.
+///
+/// And the 2.044x did not survive being measured again: the same id on the same two trees reads **1.002** here
+/// (head 1208.9 ns, opt 1211.2 ns), while head's own number in the suspect reading was 1.83x its value in this
+/// one. That leg carried `load=3.36` against its partner's 2.53, so what was being measured was the box. The
+/// lesson this group encodes is the one at the top of this file, now with a row behind it: past a certain
+/// footprint a ratio is bandwidth, and a pool that large is a probe of the harness rather than a configuration
+/// anyone ships.
+fn intersection_pool(c: &mut Criterion) {
+    check_pool_policy();
+    let mut group = c.benchmark_group("array_intersection_pool");
+    for &n in &POOL_LADDER {
+        for &len in &[512usize, 2048, 4096] {
+            // Declared, not policy-derived: the ladder holds pool size as the one independent variable, and a
+            // seed that is a literal so both arms build the identical pool.
+            let seed = 0x1E75_0000 ^ (len as u64) << 32 ^ (n as u64) << 48;
+            let mut seq = PairSeq::with_pool(len, seed, n, pair_overlap_half);
+            group.bench_function(BenchmarkId::new(format!("half_n{n}"), len), |b| {
+                b.iter(|| black_box(seq.for_each(|p| p.a.intersection_len(&p.b))))
+            });
+        }
+    }
+    group.finish();
+}
+
 /// The pool policy is arithmetic, so it is tested as arithmetic. `cargo test -p benchmarks --benches` is a CI
 /// line, which is what makes this a gate rather than a comment: a pool that quietly halved, or that grew past
 /// the budget for a shape this file did not think about, fails a build instead of moving a ratio by 12x.
@@ -749,6 +790,7 @@ criterion_group!(
     subset_pool,
     is_disjoint,
     intersection_len,
+    intersection_pool,
     intersect_ratio,
     pair_control,
     from_lsb0_bytes,
