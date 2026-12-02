@@ -234,14 +234,50 @@ fn any_eq_impl<S: Simd>(simd: S, array: &[u16], key: u16) -> bool {
     let (chunks, remainder) = array.as_chunks::<8>();
     let mut found = 0u64;
     for chunk in chunks {
-        found |= u16x8::from_slice(simd, chunk).simd_eq(keyv).to_bitmask();
+        // `& 0xff` for the same reason `count_le_impl` does it: the mask type is wide enough for the
+        // widest level, so a lane that does not exist is defined rather than guaranteed to read zero -
+        // and here a stray bit is not a miscount, it is a `contains` that answers true.
+        found |= u16x8::from_slice(simd, chunk).simd_eq(keyv).to_bitmask() & 0xff;
     }
     if found != 0 {
         return true;
     }
-    // Fewer than eight left: a lane compare against a splat would need masking, and seven scalar
-    // compares are cheaper than the mask.
-    remainder.contains(&key)
+    scan_tail_eq(simd, keyv, key, array, remainder)
+}
+
+/// The elements left over by [`any_eq_impl`]'s vector loop, without a branch per element.
+///
+/// This used to be `remainder.contains(&key)` on the argument that seven scalar compares are cheaper than
+/// building a mask. They are not, and the bench measured it: `array_contains/present` costs **502.3 ns at
+/// len 7** (no vector, seven compares) against **119.7 ns at len 8** (one vector, no tail), and the same
+/// step at 15 vs 16 (584.7 / 137.7) and 31 vs 16 (387.6 / 137.7). Seven extra compares cost more than three
+/// whole vectors do, because `contains` exits early and each early exit is a branch on a key the predictor
+/// has not seen - mispredict scale, not compare scale. (Those are round-1 screening figures, M=5/S=50 on one
+/// leg, so the *shape* is the claim: a time that tracks the tail's length rather than the array's. The
+/// quotable numbers come from the acceptance series.)
+///
+/// At `len >= 8` the fix is to compare the *overlapping* final vector, `array[len - 8..]`, which is always in
+/// bounds and needs no mask: re-testing up to seven elements the loop already tested cannot change an OR.
+/// Below 8 there is no full vector to overlap, so the fold is what removes the branch instead.
+#[inline]
+fn scan_tail_eq<S: Simd>(
+    simd: S,
+    keyv: u16x8<S>,
+    key: u16,
+    array: &[u16],
+    remainder: &[u16],
+) -> bool {
+    if remainder.is_empty() {
+        return false;
+    }
+    if array.len() >= 8 {
+        return u16x8::from_slice(simd, &array[array.len() - 8..]).simd_eq(keyv).to_bitmask()
+            & 0xff
+            != 0;
+    }
+    // `|` rather than `||`, and a fold rather than `contains`: the value of each compare is needed, the
+    // control flow is not.
+    remainder.iter().fold(false, |found, &value| found | (value == key))
 }
 
 /// How many elements of `array` are <= `key`, by scanning and accumulating.
@@ -267,7 +303,46 @@ fn count_le_impl<S: Simd>(simd: S, array: &[u16], key: u16) -> usize {
         let mask = u16x8::from_slice(simd, chunk).simd_le(keyv).to_bitmask();
         count += (mask & 0xff).count_ones() as usize;
     }
-    count + remainder.iter().filter(|&&value| value <= key).count()
+    scan_tail_le(simd, keyv, key, array, remainder, count)
+}
+
+/// The elements left over by [`count_le_impl`]'s vector loop, without double-counting the ones the loop
+/// already summed.
+///
+/// Same reason as [`scan_tail_eq`] for not leaving this to a scalar loop - the tail's cost is a branch per
+/// element, and `rank` pays it on every key: `array_rank/rank` reads **307.4 ns at len 31** (three vectors
+/// plus a seven-element tail) against **190.4 ns at len 16** for two vectors and no tail, and 201.3 ns at
+/// len 7 against 155.9 ns at len 8 - fewer elements, more time, which is the tail and not the work.
+/// (Screening-grade figures, same caveat as [`scan_tail_eq`].)
+///
+/// The overlapping final vector cannot simply be summed here, because the `8 - r` elements it shares with the
+/// loop would be counted twice. So the mask is shifted: the remainder is exactly the last `r` lanes of that
+/// vector, and `(mask & 0xff) >> (8 - r)` leaves those lanes and nothing else - the `& 0xff` comes first so
+/// nothing from an above-eight lane can be shifted down into the count. One vector compare, one shift, one
+/// `cnt`, no branch.
+#[inline]
+fn scan_tail_le<S: Simd>(
+    simd: S,
+    keyv: u16x8<S>,
+    key: u16,
+    array: &[u16],
+    remainder: &[u16],
+    mut count: usize,
+) -> usize {
+    let left = remainder.len();
+    if left == 0 {
+        return count;
+    }
+    if array.len() >= 8 {
+        let mask = u16x8::from_slice(simd, &array[array.len() - 8..]).simd_le(keyv).to_bitmask();
+        // `& 0xff` *before* the shift, so a lane above this vector's eight cannot be shifted down into the
+        // count. After the shift at most `left` bits can remain - bits 0..=7 moved down by `8 - left` - so
+        // nothing has to be masked off afterwards. (That mask is not forgotten, it is provably empty: a
+        // mutation test that deletes it finds no test to fail it.)
+        count += ((mask & 0xff) >> (8 - left)).count_ones() as usize;
+        return count;
+    }
+    remainder.iter().fold(count, |acc, &value| acc + (value <= key) as usize)
 }
 
 /// Whether `key` is in the sorted `array`.
@@ -622,6 +697,53 @@ mod tests {
         }
     }
 
+    /// Every tail shape, on dense data.
+    ///
+    /// The scan kernels split an array into whole vectors of eight plus a remainder, and the remainder is
+    /// handled by re-testing the *overlapping* final vector: `any_eq` can afford the repeat because its
+    /// combine is an OR, `count_le` has to shift the mask so the shared elements are not counted twice. Both
+    /// are wrong in a way only a boundary can show - a lane dropped, a lane counted twice, or bit i read as
+    /// lane 7-i - and `spread()`'s stride-16 data is one shape too few to trust them. So this walks every
+    /// length from 0 to 64 (every tail width, repeatedly) over stride-1 arrays, which puts the tail's values
+    /// next to the loop's values rather than 16 apart. Per element position it probes the value, the value
+    /// minus one and the value plus one - present, just below, just above - and then a fixed set of edges
+    /// (0, 7, 8, 56, 57, 63, 64, `u16::MAX`) that straddle the vector boundary from both sides.
+    #[test]
+    fn scan_tails_match_references_at_every_length_and_position() {
+        for len in 0..=64usize {
+            let array: Vec<u16> = (0..len as u16).collect();
+            assert_eq!(array.len(), len);
+            for &key in &array {
+                for probe in [key, key.saturating_sub(1), key.saturating_add(1)] {
+                    assert_eq!(
+                        any_eq(&array, probe),
+                        array.contains(&probe),
+                        "any_eq len {len} probe {probe}"
+                    );
+                    assert_eq!(
+                        count_le(&array, probe),
+                        array.iter().filter(|&&v| v <= probe).count(),
+                        "count_le len {len} probe {probe}"
+                    );
+                }
+            }
+            // The tail lanes are the interesting ones for the shift: every element in the last eight, plus
+            // one below the array and one above it.
+            for probe in [0u16, 7, 8, 56, 57, 63, 64, u16::MAX] {
+                assert_eq!(
+                    any_eq(&array, probe),
+                    array.contains(&probe),
+                    "any_eq len {len} edge probe {probe}"
+                );
+                assert_eq!(
+                    count_le(&array, probe),
+                    array.iter().filter(|&&v| v <= probe).count(),
+                    "count_le len {len} edge probe {probe}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn lower_bounds_matches_reference_on_dense_targets() {
         for &len in &[1usize, 2, 3, 7, 8, 16, 17, 64, 65, 512, 4096] {
@@ -692,6 +814,45 @@ mod tests {
             let large = Vec::from_iter(large);
             check_pair(&small, &large);
             check_pair(&large, &small);
+        }
+
+        /// Every tail width by construction, on values that are not the fixed stride-1 shape of the
+        /// exhaustive test above.
+        ///
+        /// `len % 8` *is* the scan's tail width, so drawing the length from 8..=72 covers each width 1..=7
+        /// eight times over rather than leaving the partial vector to chance - a random-length array can
+        /// happily be a whole number of vectors every time, which is the case that cannot fail. The range is
+        /// also where the scan is still the policy for `contains` (`LINEAR_SEARCH_MAX` 32) and `rank`
+        /// (`RANK_LINEAR_MAX` 64), so a tail wrong by one lane shows up as a `rank` wrong by one on every
+        /// key, not as a rare miscount. Probes are anchored on the last eight elements - the region the
+        /// overlapping final vector re-tests - at the element, one below it, and one above.
+        #[test]
+        fn proptest_scan_tails_match_references(
+            len in 8usize..=72,
+            offset in 0usize..16,
+            lane in 0usize..8,
+        ) {
+            let array = spread(len, offset);
+            let last = len - 1;
+            for &anchor in &[array[last - lane], array[last]] {
+                for probe in [anchor, anchor.saturating_sub(1), anchor.saturating_add(1)] {
+                    prop_assert_eq!(
+                        any_eq(&array, probe),
+                        array.contains(&probe),
+                        "any_eq len {} lane {} probe {}", len, lane, probe
+                    );
+                    prop_assert_eq!(
+                        count_le(&array, probe),
+                        array.iter().filter(|&&v| v <= probe).count(),
+                        "count_le len {} lane {} probe {}", len, lane, probe
+                    );
+                    prop_assert_eq!(
+                        rank(&array, probe),
+                        rank_reference(&array, probe),
+                        "rank len {} lane {} probe {}", len, lane, probe
+                    );
+                }
+            }
         }
 
         #[test]
