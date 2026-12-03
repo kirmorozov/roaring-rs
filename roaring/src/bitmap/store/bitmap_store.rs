@@ -211,15 +211,13 @@ impl BitmapStore {
         // start key bits
         removed += (self.bits[start_key] & (u64::MAX << start_bit)).count_ones();
         self.bits[start_key] &= !(u64::MAX << start_bit);
-        // counts bits in between
-        for word in &self.bits[start_key + 1..end_key] {
-            removed += word.count_ones();
-            // When popcnt is available zeroing in this loop is faster,
-            // but we opt to perform reasonably on most cpus by zeroing after.
-            // By doing that the compiler uses simd to count ones.
-        }
-        // do zeroing outside the loop
+        // Count the ones and clear the word in the same walk, so these bytes are touched once. The
+        // loop used to be split, with a comment arguing that a count-only loop vectorizes better; the
+        // fused form keeps the same reduction shape (one popcount into one accumulator per word) and
+        // adds the store to the same iteration. Timings in the PR decide whether the split was buying
+        // anything, so the old reasoning is not left here as a comment that no longer describes code.
         for word in &mut self.bits[start_key + 1..end_key] {
+            removed += word.count_ones();
             *word = 0;
         }
         // end key bits
@@ -970,6 +968,44 @@ impl BitXorAssign<&ArrayStore> for BitmapStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A middle removal touches the start word, the end word, and the whole words between - and
+    /// nothing else.
+    ///
+    /// `remove_range`'s middle loop counts ones and clears them. Fusing those two effects is what
+    /// this file's change does, and it is the one place in the function where a store could reach a
+    /// word the caller did not hand over, so the words outside the middle are asserted byte for byte
+    /// rather than trusted. `len` is checked twice over: against the arithmetic the call reports, and
+    /// against a fresh popcount of the container, which is what a stale `len` would fail.
+    #[test]
+    fn remove_range_middle_leaves_every_other_word_alone() {
+        let mut store = BitmapStore::new();
+        store.insert_range(0..=u16::MAX);
+        assert_eq!(store.len(), 65_536);
+
+        // Word 10 from bit 3, word 983 up to bit 8: the middle is words 11..=982, which is 972 words
+        // - the ~95% band of a container, where an over-wide store would have the most room to hide.
+        let removed = store.remove_range(643u16..=62_920u16);
+        assert_eq!(removed, 61 + 972 * 64 + 9, "counted bits removed");
+        assert_eq!(store.len(), 65_536 - removed, "len tracks the removal");
+        assert_eq!(
+            store.bits.iter().map(|w| u64::from(w.count_ones())).sum::<u64>(),
+            store.len(),
+            "len disagrees with the container itself"
+        );
+
+        // The two partial words keep exactly the bits the range did not cover...
+        assert_eq!(store.bits[10], 0b111, "start word keeps its low bits");
+        assert_eq!(store.bits[983], !((1u64 << 9) - 1), "end word keeps its high bits");
+        // ...the middle is empty...
+        assert!(store.bits[11..983].iter().all(|w| *w == 0), "a middle word survived the removal");
+        // ...and the words outside the range are as they were: all set. This is the assertion a
+        // container-sized buffer cannot give you, because nothing else lives there to notice.
+        assert!(
+            store.bits[..10].iter().chain(store.bits[984..].iter()).all(|w| *w == u64::MAX),
+            "a word outside the range was written"
+        );
+    }
 
     #[test]
     fn test_bitmap_remove_smallest() {
