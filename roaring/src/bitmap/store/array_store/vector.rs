@@ -1049,6 +1049,159 @@ mod test {
         assert_eq!(out.into_inner(), want);
     }
 
+    /// A visitor that writes, and is not a counter: it forwards every call to a [`VecWriter`] and
+    /// leaves [`BinaryOperationVisitor::as_counter`] at its default `None`, which is the only thing
+    /// [`and_count_sve2`] tests to decide whether it may take the SVE2 walk.
+    ///
+    /// It exists so the guard below is about *writing visitors* rather than about one type name: a
+    /// future change that routes calls by `TypeId::of::<VecWriter>()` instead of by `as_counter()`
+    /// would send this visitor into a kernel, and the guard is meant to notice.
+    #[cfg(all(target_arch = "aarch64", feature = "std"))]
+    struct WritingVisitor(VecWriter);
+
+    #[cfg(all(target_arch = "aarch64", feature = "std"))]
+    impl BinaryOperationVisitor for WritingVisitor {
+        fn visit_vector<S: Simd>(&mut self, value: u16x8<S>, mask: mask16x8<S>) {
+            self.0.visit_vector(value, mask)
+        }
+        fn visit_scalar(&mut self, value: u16) {
+            self.0.visit_scalar(value)
+        }
+        fn visit_slice(&mut self, values: &[u16]) {
+            self.0.visit_slice(values)
+        }
+        fn visit_packed(&mut self, values: &[u16; LANES], len: usize) {
+            self.0.visit_packed(values, len)
+        }
+        // `as_counter` deliberately not implemented: this visitor wants the values.
+    }
+
+    /// The guard that keeps the deleted SVE2 `and` **writer** out of the tree.
+    ///
+    /// `and_sve2` (the writing walk; the counter walk stayed) was deleted because the sealed campaign
+    /// `final9-ad8d0bb` — 30 ids, two legs per arm, printed by `table.py@6d6afb17` — put it at
+    /// **flat 19 / win 4 / loss 7**: the wins were 1.3–1.8 ns on 38–44 ns rows at n=8 and n=16, and the
+    /// losses were `and/n=4096_overlap=5pct_dist=spread_pool=64` 1937.9 → 2104.3 ns and
+    /// `and/n=2048_overlap=5pct_dist=spread_pool=126` 1007.2 → 1088.4 ns, both outside that row's own
+    /// null deviation. A kernel that measures flat-to-worse does not get a gate branch kept warm for a
+    /// better day, so the walk is gone rather than hidden behind a size or density heuristic — and this
+    /// test is what makes "gone" a claim the suite checks instead of a claim the git log remembers.
+    ///
+    /// **Its own failure mode is the point, so it is shown, not assumed.** `sve2_writer == 0` on its own
+    /// is the shape of every check that cannot fail here (RUNBOOK R10): it is equally true if the
+    /// counter is dead, if `note_sve2_writer_walk` loses its call, or if this CPU never had SVE2. So the
+    /// last block drives the writer counter through the walk that *was* defended by measurement
+    /// (`sub_gate`, whose `sub_sve2` walk wins 0.89–0.91 with zero losses in the same campaign) and
+    /// requires it to record `1`, and the counter walk through `and_gate` and requires `1` there. Delete
+    /// `note_sve2_writer_walk` and this test fails on that block while the first two go green: the zero
+    /// above is then demonstrably a measurement and not silence.
+    ///
+    /// `aarch64`-only, on purpose. On x86 `note_sve2_writer_walk` compiles to nothing and the SVE2
+    /// counters do not exist at all, so `sve2_writer == 0` there is true for *every* source, guarded or
+    /// not — a check that passes by dying. x86 CI gets `a_closed_gate_walks_the_portable_path`; only a
+    /// CPU that can execute the walk can prove it was not entered.
+    #[cfg(all(target_arch = "aarch64", feature = "std"))]
+    #[test]
+    fn a_writing_visitor_enters_no_sve2_writer_walk_because_the_measurement_did_not_defend_it() {
+        if !aarch64::have_sve2() {
+            // Loud, not green: see an_open_gate_walks_the_sve2_paths for why a skipped proof has to be
+            // findable in the log. The claim this machine can make is the closed-gate one.
+            std::eprintln!(
+                "SKIP a_writing_visitor_enters_no_sve2_writer_walk_because_the_measurement_did_not_\
+                 defend_it: is_aarch64_feature_detected says sve2={}, so no SVE2 walk is reachable \
+                 here and the writer counter could stay 0 whatever the source says; this proof needs \
+                 an SVE2 CPU (the Spark, or CI's aarch64 (SVE2) job)",
+                std::arch::is_aarch64_feature_detected!("sve2"),
+            );
+            return;
+        }
+        let (lhs, rhs) = ragged_pair();
+        let want: Vec<u16> = lhs.iter().copied().filter(|v| rhs.binary_search(v).is_ok()).collect();
+        assert!(
+            !want.is_empty() && want.len() < lhs.len(),
+            "the fixture must both intersect and drop something: {} of {}",
+            want.len(),
+            lhs.len()
+        );
+
+        // 1. A writing visitor with the gate open takes the portable walk, and no SVE2 walk of any
+        //    kind. This is the guard.
+        take_walks();
+        let mut out = WritingVisitor(VecWriter::new(lhs.len()));
+        and_gate(&lhs, &rhs, &mut out, true);
+        let w = take_walks();
+        assert_eq!(
+            w,
+            Walks { portable: 1, ..Walks::default() },
+            "a writing visitor with the gate open must take the portable walk and enter no SVE2 \
+             writer walk; the writer was measured flat-to-worse and deleted, so an open gate is not \
+             licence to route a writing `and` into one (got {:?})",
+            w
+        );
+        assert_eq!(
+            out.0.into_inner(),
+            want,
+            "the portable walk must still produce the intersection"
+        );
+
+        // 2. Same through the shipped writer type, so block 1 is not a property of my wrapper.
+        let leaked = take_walks();
+        assert_eq!(
+            leaked,
+            Walks::default(),
+            "block 1 must have drained its own counters; a leftover {:?} means a count leaked \
+             between blocks and every number below is borrowed from the block before it",
+            leaked
+        );
+        let mut out = VecWriter::new(lhs.len());
+        and_gate(&lhs, &rhs, &mut out, true);
+        let w = take_walks();
+        assert_eq!(
+            w,
+            Walks { portable: 1, ..Walks::default() },
+            "`VecWriter` with the gate open must likewise take the portable walk (got {:?})",
+            w
+        );
+        assert_eq!(out.into_inner(), want);
+
+        // 3. The counters are live: the walks that the measurement *did* defend do register. Without
+        //    this, blocks 1 and 2 assert nothing (R10).
+        let mut out = VecWriter::new(lhs.len());
+        sub_gate(&lhs, &rhs, &mut out, true);
+        let w = take_walks();
+        assert_eq!(
+            w,
+            Walks { sve2_writer: 1, ..Walks::default() },
+            "`sub`'s defended writer walk must record itself, or the zero in blocks 1-2 is \
+             indistinguishable from a dead counter (got {:?})",
+            w
+        );
+        let want_sub: Vec<u16> =
+            lhs.iter().copied().filter(|v| rhs.binary_search(v).is_err()).collect();
+        assert_eq!(out.into_inner(), want_sub);
+
+        take_walks();
+        let mut counter = CardinalityCounter::new();
+        and_gate(&lhs, &rhs, &mut counter, true);
+        let w = take_walks();
+        assert_eq!(
+            w,
+            Walks { sve2_counter: 1, ..Walks::default() },
+            "a counter visitor with the gate open must record the SVE2 counter walk (got {:?})",
+            w
+        );
+        assert_eq!(counter.into_inner(), want.len() as u64);
+
+        // 4. Nothing is left counting: every block above read its own snapshot, so no block's zero was
+        //    produced by a previous block's reset.
+        assert_eq!(
+            take_walks(),
+            Walks::default(),
+            "the walks must be drained at the end of the test; anything left means a walk was \
+             counted twice and the per-block numbers above are not each call's own"
+        );
+    }
+
     /// The control aspect, proven to be the same *code* and not merely the same name.
     ///
     /// Every ratio in the campaign's tables is measured against `or`, so the claim has to survive
