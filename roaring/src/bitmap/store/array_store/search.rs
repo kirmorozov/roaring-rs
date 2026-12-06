@@ -1,31 +1,63 @@
-//! Branchless search over the sorted `u16` array behind `ArrayStore`.
+//! Searching and scanning the sorted `u16` array behind `ArrayStore`.
 //!
-//! # Why these are written by hand
+//! # What is hand-written here, and what is not
 //!
 //! `ArrayStore`'s operations are search-dominated: `contains` and `rank` are one search each,
-//! `is_subset`/`is_disjoint` walk two sorted arrays, and the skewed intersection binary searches a
-//! large array for four elements of a small one at a time. Written with `core`'s `binary_search`
-//! and `partition_point`, every level of those searches is a *three-way comparison feeding an
-//! unpredictable branch*: `core` compares, jumps on equality, and picks a half to continue with.
-//! Probes against a container are effectively random relative to its contents, so those branches
-//! mispredict often, and a mispredict costs far more than the compare-and-select that
-//! the data-dependent arithmetic compiles to.
+//! `is_subset`/`is_disjoint` walk two sorted arrays, and the skewed intersection searches a large array
+//! for four elements of a small one at a time. Two of those shapes are written by hand and one is not,
+//! and the split is a measurement rather than a preference.
 //!
-//! So every search here is written as data-dependent arithmetic - `base += (array[mid] < key) *
-//! half` - which LLVM turns into a `csel`, and the only branches left are the loop count (a
-//! compile-time-bounded trip, predictable) and the early exit of the subset/disjoint tests (not
-//! taken in the common case). That is a *portable* restructuring: it pays at `-C
-//! target-cpu=generic` as much as at `native`, which is the point - it does not need a target
-//! feature to work.
+//! Hand-written: the two scans, [`any_eq`] and [`count_le`], which compare eight `u16`s at a time with
+//! the results combined by `|` and `count_ones` so that no comparison becomes a jump; and
+//! [`lower_bounds`], which searches four keys in one pass and has no counterpart in the standard library,
+//! which searches one key at a time.
+//!
+//! Not hand-written: every single-key search. This module used to write those too, as data-dependent
+//! arithmetic -- `base += (array[mid] < key) * half` -- on the theory that a branchless form pays one L1
+//! latency per level but escapes the mispredicts, since probes against a container are effectively random
+//! relative to its contents. Two legs of the sealed campaign `a2a3a5` tested that theory by forcing the
+//! constant that chose between the two forms to each pole -- always the hand-written search, always the
+//! standard library's -- over the same bench file and the same 1024-key pool:
+//!
+//! ```text
+//!   array_contains/absent   len    hand-written   standard library   std is faster by
+//!                             64        1331.0            335.4           3.97x
+//!                            128        1495.4            383.0           3.90x
+//!                            512        1827.6            492.1           3.71x
+//!                           2048        2070.2            624.0           3.32x
+//!                           4096        2180.3            699.8           3.12x
+//! ```
+//!
+//! (M=5/S=50, one leg each: screening grade, so the claim is the shape and not the ns. `present` and
+//! `array_rank/rank` show the same ratios.) The hand-written kernel lost at *every* length above the scan
+//! threshold, by three- to fourfold, and there was no interval in which it won -- which is exactly what a
+//! threshold constant exists to find, and the reason both it and the kernel are gone.
+//!
+//! The mechanism is in `core`'s own source, and it is worth reading before writing another one. Core's
+//! loop is the same shape as the deleted one -- `while size > 1`, `half = size / 2`, a select on `base` --
+//! with one thing added: the select goes through [`core::hint::select_unpredictable`], whose stated
+//! purpose is that "binary search interacts poorly with branch prediction". That hint exists because LLVM
+//! otherwise turns such a select back into a branch when it believes the branch predictable, and a branch
+//! on an unpredictable key is the mispredict storm the form was written to avoid -- about 3.5 mispredicts
+//! a probe at len 128, at mispredict scale, which is the 4x above. The deleted kernel was not a worse
+//! algorithm; it was the same algorithm without the one annotation that keeps it branchless, and the
+//! standard library has carried that annotation since 1.88. A second copy of it would have to earn its
+//! keep with a win, and it did not.
+//!
+//! Two consequences to keep in mind while editing this file. `is_subset`/`is_disjoint`'s skip paths search
+//! as well, once per element of the short side, and they now use core's kernel like everything else; the
+//! pairwise numbers published for those paths were measured against the deleted kernel, so they are
+//! re-measured in this series like anything else. And the scans stay hand-written because they do win:
+//! see [`LINEAR_SEARCH_MAX`] for what they beat and by how much.
 //!
 //! # The vector-length question
 //!
 //! At the lengths an array container actually holds (up to `ARRAY_LIMIT`, so at most 8 KiB of
 //! L1-resident `u16`s) a linear scan can be competitive with a binary search: the scan is a chain of
-//! independent compares, while a binary search pays one *dependent* load per level. Which one wins is
-//! a crossover, not a style choice, so three shapes exist here and the constants say where the
-//! measured crossings are: a scan below `LINEAR_SEARCH_MAX`/`RANK_LINEAR_MAX`, the branchless search
-//! up to `BRANCHLESS_SEARCH_MAX`, and the standard library's branchy search above it.
+//! independent compares, while a binary search pays one *dependent* load per level. Which one wins is a
+//! crossover, not a style choice, so two shapes exist here and the constants say where the measured
+//! crossing is: a scan below [`LINEAR_SEARCH_MAX`]/[`RANK_LINEAR_MAX`], and the standard library's search
+//! above it.
 //!
 //! "Can be" is load-bearing. The first version of this module wrote the scan as an ordinary Rust loop
 //! and claimed in this comment that it was a chain of vector compares. Nobody had checked, and the
@@ -79,26 +111,11 @@ const LINEAR_SEARCH_MAX: usize = 32;
 
 /// Like [`LINEAR_SEARCH_MAX`], for `rank`, which counts rather than finds: a scan there is a
 /// compare-and-accumulate over the whole array, so it stays ahead of a binary search to a slightly
-/// larger length.
+/// larger length. How far ahead is measured, not assumed: `array_rank/rank` scan against core's search
+/// reads 151.9 / 200.6 at len 8, 181.8 / 244.2 at 16 and 266.2 / 290.7 at 31 -- scan ahead -- and 392.4 /
+/// 339.4 at 64, where it is behind. So the crossing is between 31 and 64 and the 64 below is one pole too
+/// far; round 7's `rank0`/`rankhuge` legs at the lengths in `THRESHOLD_SIZES` set the value that ships.
 const RANK_LINEAR_MAX: usize = 64;
-
-/// Elements at or below this length: `contains` and `rank` use this module's branchless binary
-/// search; above it they defer to the standard library's.
-///
-/// This is not a style preference, it is a measured shape. A branchless search replaces "predict the
-/// next compare and run its load early" with "wait for the previous load, then compute the next
-/// address", so it costs one L1 latency per level *whether or not* the predictor would have guessed
-/// right. `slice::binary_search` keeps the branches, and where the predictor can learn the key stream
-/// the loads pipeline: at len 4096 that difference measured 898 ns vs 2845 ns per 64 probes on x86 at a
-/// screening budget, and the same shape showed up in a Spark leg. Neither number is an acceptance
-/// claim; the sweep legs are what settle where the line is. The branchless form is still the right one below this
-/// length because there the mispredicts, not the latency chain, dominate - but "still" needs to be
-/// re-measured, which is what setting this to 0 or to a huge value does in the crossover campaign.
-///
-/// `is_subset`'s skip path keeps using the branchless kernels unconditionally: there the search runs
-/// once per element of the short side, so its cost is buried in the merge and the shapes below do not
-/// apply to it.
-const BRANCHLESS_SEARCH_MAX: usize = 128;
 
 /// If one side is more than this many times longer than the other, `is_subset`/`is_disjoint` binary
 /// search the short side's elements in the long one (skipping along it) instead of merging through
@@ -108,112 +125,28 @@ const BRANCHLESS_SEARCH_MAX: usize = 128;
 /// intersection.
 const GALLOP_THRESHOLD: usize = 64;
 
-/// The first index of `array` whose value is >= `key`, searching a non-empty slice.
-///
-/// Branchless: the only loop branch is the trip count, and the comparison feeds arithmetic rather
-/// than a jump.
-#[inline(always)]
-fn lower_bound_nonempty(array: &[u16], key: u16) -> usize {
-    debug_assert!(!array.is_empty());
-    let mut base = 0usize;
-    let mut size = array.len();
-    while size > 1 {
-        let half = size / 2;
-        // SAFETY: `size > 1` implies `half = size / 2 < size`, and the invariant `base + size <=
-        // array.len()` (below) gives `base + half < array.len()`.
-        let mid = unsafe { *array.get_unchecked(base + half) };
-        // Both halves of the comparison are branchless: `base` advances by `half` or by nothing.
-        base += (mid < key) as usize * half;
-        size -= half;
-    }
-    // Invariant, maintained by both updates: every element before `base` is < `key`, and every
-    // element at or after `base + size` is >= `key`. At the exit `size == 1`, so the boundary is at
-    // `base` or `base + 1`, which is what the final comparison decides. It also bounds `base` by
-    // `base + size - 1 == array.len() - 1`, so the load below is in bounds.
-    // SAFETY: `base < array.len()` by the bound above.
-    let last = unsafe { *array.get_unchecked(base) };
-    base + (last < key) as usize
-}
-
-/// The first index of `array` whose value is > `key`, searching a non-empty slice.
-#[inline(always)]
-fn upper_bound_nonempty(array: &[u16], key: u16) -> usize {
-    debug_assert!(!array.is_empty());
-    let mut base = 0usize;
-    let mut size = array.len();
-    while size > 1 {
-        let half = size / 2;
-        // SAFETY: as in `lower_bound_nonempty`, `half < size` and `base + size <= array.len()`.
-        let mid = unsafe { *array.get_unchecked(base + half) };
-        base += (mid <= key) as usize * half;
-        size -= half;
-    }
-    // SAFETY: as in `lower_bound_nonempty`, `base < array.len()`.
-    let last = unsafe { *array.get_unchecked(base) };
-    base + (last <= key) as usize
-}
-
 /// The first index of `array` whose value is >= `key`, or `array.len()`.
+///
+/// [`slice::partition_point`], not a hand-written search. The measurement that decided it is in the module
+/// doc; the short version is that core's loop is the same shape as the kernel it replaced plus
+/// [`core::hint::select_unpredictable`] on the select, which is what keeps it from being turned back into
+/// a branch, and it was three to four times faster at every length above the scan threshold. The predicate
+/// is `<` rather than `<=` because this is the *inclusive* lower bound: the first element that is not less
+/// than `key`.
 #[inline]
 pub(crate) fn lower_bound(array: &[u16], key: u16) -> usize {
-    if array.is_empty() {
-        0
-    } else {
-        lower_bound_nonempty(array, key)
-    }
+    array.partition_point(|&value| value < key)
 }
 
-/// The number of elements of `array` that are <= `key`, i.e. the first index whose value is >
-/// `key`.
+/// The number of elements of `array` that are <= `key`, i.e. the first index whose value is > `key`.
+///
+/// As [`lower_bound`], with `<=`. A container holds no duplicates, so this is the insertion point plus one
+/// when `key` is present -- and unlike computing the insertion point and then testing the element there,
+/// it is one search and no second dependent load. `rank` depends on that: the version that searched and
+/// then re-loaded measured 1.23x to 1.28x over `head` at len 512..4096 for what is one extra `ldr`.
 #[inline]
 pub(crate) fn upper_bound(array: &[u16], key: u16) -> usize {
-    if array.is_empty() {
-        0
-    } else {
-        upper_bound_nonempty(array, key)
-    }
-}
-
-/// The same boundary as [`lower_bound`], from the standard library's branchy search.
-///
-/// `Err(i)` is the insertion point, which is exactly the first index whose value is >= `key`, so both
-/// arms of the match are the same value.
-#[inline]
-fn lower_bound_std(array: &[u16], key: u16) -> usize {
-    match array.binary_search(&key) {
-        Ok(i) | Err(i) => i,
-    }
-}
-
-/// The same boundary as [`upper_bound`], from the standard library's branchy search.
-///
-/// A container holds no duplicates, so the first index above `key` is the insertion point plus one
-/// when `key` is present.
-#[inline]
-fn upper_bound_std(array: &[u16], key: u16) -> usize {
-    let index = lower_bound_std(array, key);
-    index + usize::from(array.get(index) == Some(&key))
-}
-
-/// The first index of `array` whose value is >= `key`, by whichever search shape [`BRANCHLESS_SEARCH_MAX`]
-/// says is cheaper at this length. This, not [`lower_bound`], is what the container call sites use.
-#[inline]
-pub(crate) fn search_lower(array: &[u16], key: u16) -> usize {
-    if array.len() <= BRANCHLESS_SEARCH_MAX {
-        lower_bound(array, key)
-    } else {
-        lower_bound_std(array, key)
-    }
-}
-
-/// As [`search_lower`], for the exclusive boundary.
-#[inline]
-pub(crate) fn search_upper(array: &[u16], key: u16) -> usize {
-    if array.len() <= BRANCHLESS_SEARCH_MAX {
-        upper_bound(array, key)
-    } else {
-        upper_bound_std(array, key)
-    }
+    array.partition_point(|&value| value <= key)
 }
 
 /// Whether `key` occurs in `array`, by scanning.
@@ -405,23 +338,31 @@ fn scan_tail_le<S: Simd>(
 }
 
 /// Whether `key` is in the sorted `array`.
+///
+/// Two shapes, chosen by length: a scan at or below [`LINEAR_SEARCH_MAX`], core's search above. The scan
+/// is the hand-written part and it is the win -- 106.0 ns against 149.1 at len 8 and 138.3 against 179.9
+/// at 16, per 64 probes, in the sealed campaign's committed legs -- and above the threshold there is
+/// nothing to win: `head`'s `binary_search(..).is_ok()` is what runs there, because the version that
+/// searched for an insertion point and then re-loaded the element to test it cost 1.23x to 1.28x over
+/// `head` at len 512..4096 for one extra `ldr`.
 #[inline]
 pub(crate) fn contains(array: &[u16], key: u16) -> bool {
     if array.len() <= LINEAR_SEARCH_MAX {
         return any_eq(array, key);
     }
-    let index = search_lower(array, key);
-    // `index` can be `array.len()`; `get` keeps this a compare rather than a panic path.
-    matches!(array.get(index), Some(&value) if value == key)
+    array.binary_search(&key).is_ok()
 }
 
 /// The number of elements of the sorted `array` that are <= `key`.
+///
+/// Shapes as in [`contains`], with [`count_le`] as the scan and [`upper_bound`] (one `partition_point`,
+/// no second load) above [`RANK_LINEAR_MAX`].
 #[inline]
 pub(crate) fn rank(array: &[u16], key: u16) -> u64 {
     if array.len() <= RANK_LINEAR_MAX {
         return count_le(array, key) as u64;
     }
-    search_upper(array, key) as u64
+    upper_bound(array, key) as u64
 }
 
 /// Whether every element of the sorted `lhs` is in the sorted `rhs`.
@@ -498,7 +439,7 @@ fn is_subset_skip(small: &[u16], large: &[u16]) -> bool {
         if large.is_empty() {
             return false;
         }
-        let index = lower_bound_nonempty(large, value);
+        let index = lower_bound(large, value);
         if large.get(index) != Some(&value) {
             return false;
         }
@@ -518,7 +459,7 @@ fn is_disjoint_skip(small: &[u16], large: &[u16]) -> bool {
         if large.is_empty() {
             return true;
         }
-        let index = lower_bound_nonempty(large, value);
+        let index = lower_bound(large, value);
         if large.get(index) == Some(&value) {
             return false;
         }
@@ -545,7 +486,8 @@ pub(crate) fn lower_bounds(array: &[u16], targets: [u16; 4]) -> [usize; 4] {
         let half = size / 2;
         for (base, target) in bases.iter_mut().zip(targets) {
             // SAFETY: for each lane, `half < size` and `base + size <= array.len()`, so `base +
-            // half` is in bounds (the same invariant as in `lower_bound_nonempty`, per lane).
+            // half` is in bounds per lane: `base + size <= array.len()` is the invariant the loop
+            // maintains, `half < size`, and `size > 1` gives `half < size`.
             let mid = unsafe { *array.get_unchecked(*base + half) };
             *base += (mid < target) as usize * half;
         }
@@ -607,7 +549,7 @@ mod tests {
         if array.len() < range_count {
             return false;
         }
-        let start_i = search_lower(array, start);
+        let start_i = lower_bound(array, start);
         if array.get(start_i) != Some(&start) {
             return false;
         }
@@ -619,8 +561,8 @@ mod tests {
     }
 
     fn interval_len_via_kernels(array: &[u16], start: u16, end: u16) -> usize {
-        let start_id = search_lower(array, start);
-        let end_id = search_upper(array, end);
+        let start_id = lower_bound(array, start);
+        let end_id = upper_bound(array, end);
         end_id.saturating_sub(start_id)
     }
 
@@ -632,10 +574,9 @@ mod tests {
     /// each power of two, and around each constant that switches algorithm. The lengths at which a
     /// kernel is most likely to be wrong are the ones where it stops being used.
     fn interesting_lengths() -> Vec<usize> {
-        let mut lens = vec![0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127];
-        for &threshold in
-            &[LINEAR_SEARCH_MAX, RANK_LINEAR_MAX, GALLOP_THRESHOLD, BRANCHLESS_SEARCH_MAX]
-        {
+        let mut lens =
+            vec![0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129];
+        for &threshold in &[LINEAR_SEARCH_MAX, RANK_LINEAR_MAX, GALLOP_THRESHOLD] {
             for delta in 0..3usize {
                 lens.extend(threshold.saturating_sub(delta)..=threshold + delta);
             }
@@ -947,11 +888,9 @@ mod tests {
             prop_assert_eq!(rank(&array, key), rank_reference(&array, key));
             prop_assert_eq!(lower_bound(&array, key), lower_bound_reference(&array, key));
             prop_assert_eq!(upper_bound(&array, key), upper_bound_reference(&array, key));
-            // The policy wrappers, which may substitute the standard library's search above
-            // BRANCHLESS_SEARCH_MAX, must return the same boundary as the kernels they replace. This
-            // is the only test here whose arrays reach past the threshold.
-            prop_assert_eq!(search_lower(&array, key), lower_bound_reference(&array, key));
-            prop_assert_eq!(search_upper(&array, key), upper_bound_reference(&array, key));
+            // `lower_bound`/`upper_bound` above are the boundary every container call site now uses;
+            // the arrays here reach past every threshold in the file, which is what makes the two
+            // predicates (`< key` and `<= key`) get exercised on data where they differ.
         }
 
         #[test]
