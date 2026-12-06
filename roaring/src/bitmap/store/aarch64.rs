@@ -106,62 +106,6 @@ pub(crate) mod sve2 {
         table
     };
 
-    /// Lanes of `a` that also appear in `b`, as a bitmask: bit `i` is set if `a[i]` occurs in `b`.
-    ///
-    /// Only the low [`LANES`](super::LANES) bits are meaningful. This is the `PCMPISTRM` with a
-    /// unit mask: `matrix_cmp_u16` in `array_store::vector` needs eight rotates,
-    /// eight compares and seven ors, and `MATCH` does it in one - `MATCH` is segment-based, so
-    /// with `.h` each lane is compared against exactly the eight lanes of its own 128-bit segment.
-    ///
-    /// The predicate is folded to a bitmask with `SEL` (select the weight of each matched lane)
-    /// and `UADDV`. `UADDV` is only accepted by the assembler over `.s`/`.d` lanes, which is why
-    /// the weights are summed as four words: little-endian, word `k` holds lane `2k` in its low
-    /// halfword and lane `2k + 1` in its high one, and since the weights are at most 128 neither
-    /// half can carry into the other. The result is then `mask | (mask_odd << 16)`.
-    ///
-    /// ### Safety
-    ///
-    /// The CPU must implement SVE2, and `a` and `b` must each be readable for [`LANES`](super::LANES)
-    /// `u16`.
-    ///
-    /// Registers the block kills: `x0`, `z0`-`z3` (as `v0`-`v3`) and `p0`, `p1`. `z4` carries the
-    /// lane weights in, `x1`/`x2` the pointers, `x9` the block length.
-    // `#[inline]` rather than `#[inline(always)]`: rustc rejects the latter together with
-    // `#[target_feature]` (rust-lang/rust#145574). The callers are the `#[target_feature]` walks in
-    // `array_store::vector`, where these blocks are the whole body of the loop step.
-    #[inline]
-    #[target_feature(enable = "sve2")]
-    pub(crate) unsafe fn match_bits(a: *const u16, b: *const u16) -> u32 {
-        let sum: u64;
-        let weights: uint16x8_t = unsafe { vld1q_u16(WEIGHTS.as_ptr()) };
-        unsafe {
-            asm!(
-                "whilelt p1.h, xzr, x9",
-                "ld1h {{z0.h}}, p1/z, [x1]",
-                "ld1h {{z1.h}}, p1/z, [x2]",
-                "match p0.h, p1/z, z0.h, z1.h",
-                "eor z3.h, z3.h, z3.h",
-                "sel z2.h, p0, z4.h, z3.h",
-                "uaddv d2, p1, z2.s",
-                "fmov x0, d2",
-                out("x0") sum,
-                in("x1") a,
-                in("x2") b,
-                in("x9") LANES as u64,
-                in("v4") weights,
-                lateout("v0") _,
-                lateout("v1") _,
-                lateout("v2") _,
-                lateout("v3") _,
-                lateout("p0") _,
-                lateout("p1") _,
-                options(nostack, preserves_flags),
-            );
-        }
-        // Undo the even/odd split described above.
-        ((sum & 0xff) | ((sum >> 16) & 0xff)) as u32
-    }
-
     /// The number of lanes of `a` that also appear in `b`.
     ///
     /// This is what a [`CardinalityCounter`](super::super::array_store::visitor::CardinalityCounter)
@@ -322,17 +266,6 @@ mod tests {
     use alloc::vec::Vec;
     use proptest::prelude::*;
 
-    /// The reference for the membership kernels: every lane of `a` against every lane of `b`.
-    fn reference_bits(a: &[u16], b: &[u16]) -> u32 {
-        let mut bits = 0u32;
-        for (i, &x) in a.iter().enumerate() {
-            if b.contains(&x) {
-                bits |= 1 << i;
-            }
-        }
-        bits
-    }
-
     fn reference_intersect(a: &[u16], b: &[u16]) -> Vec<u16> {
         a.iter().copied().filter(|x| b.contains(x)).collect()
     }
@@ -350,13 +283,6 @@ mod tests {
     }
 
     proptest! {
-        #[test]
-        fn match_bits_agrees_with_the_reference((a, b) in blocks()) {
-            if !have_sve2() { return Ok(()); }
-            let bits = unsafe { match_bits(a.as_ptr(), b.as_ptr()) };
-            prop_assert_eq!(bits, reference_bits(&a, &b));
-        }
-
         #[test]
         fn match_count_agrees_with_the_reference((a, b) in blocks()) {
             if !have_sve2() { return Ok(()); }
@@ -417,14 +343,18 @@ mod tests {
         }
         let a: [u16; LANES] = [0, 1, 2, 3, 0, 7, 2, 8];
         let b: [u16; LANES] = [8, 0, 7, 4, 5, 6, 7, 2];
-        let bits = unsafe { match_bits(a.as_ptr(), b.as_ptr()) };
-        assert_eq!(bits, reference_bits(&a, &b));
         let count = unsafe { match_count(a.as_ptr(), b.as_ptr()) };
-        assert_eq!(bits.count_ones() as usize, count);
-        // The intersection's *values* are no longer produced by an SVE kernel - the writer that
-        // packed them was deleted as unmeasured - so what remains of its claim is that the counter
-        // agrees with the reference intersection, which is the same fact the packed writer used to
-        // check from the other side.
+        // What this test can no longer catch, said out loud: until the bitmask kernel went, this also
+        // asserted that the bitmask's popcount equalled the counter's return - a kernel-against-kernel
+        // check, the only one here. That kernel lost its last production caller when the `and` writer
+        // walk was deleted in 495c07c, and deleting a kernel no production path calls is the rule that
+        // made CI catch the unfinished deletion in the first place, so the cross-check went with it.
+        // What survives is stronger anyway: every remaining kernel against the *scalar* reference - the
+        // counter against the reference intersection here, and the packed writer's `found`/store pair
+        // against the reference difference below - not against a second kernel that could share a bug.
+        // The kernel and its own differential proptest are recoverable with
+        // `git show d85b5bd:roaring/src/bitmap/store/aarch64.rs`. Nothing in this tree names it any more,
+        // which is the point: the lint that caught the half-finished deletion stays able to fail.
         assert_eq!(count, reference_intersect(&a, &b).len());
 
         let found = unsafe { found_or(zero_found_mask(), a.as_ptr(), b.as_ptr()) };
