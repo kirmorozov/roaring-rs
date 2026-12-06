@@ -78,16 +78,17 @@
 //! is - [`LINEAR_SEARCH_MIN`]..=[`LINEAR_SEARCH_MAX`] for `contains`,
 //! [`RANK_LINEAR_MIN`]..=[`RANK_LINEAR_MAX`] for `rank`.
 //!
-//! Three of those four numbers are now measured on both sides of their crossing, each against its own
+//! All four of those numbers are now measured on both sides of their crossing, each against its own
 //! pole pair's identical-code control, and the docs carry the readings, the bands and the round:
 //! `contains`' floor 5 (1.09x against at 4, 0.89x ahead at 5, on that pair's 0.20 %-worst control),
 //! `rank`'s floor 8 (ties at 5, 6 and 7, clear wins from 8) and `rank`'s ceiling 40 (tie at 48, loss
-//! from 56 - on two independent pairs, which is why that one ships). The fourth is `contains`' ceiling,
-//! deliberately left at the `main`-equivalent 32 because 33..=56 has not been separated from the
-//! instrument floor by a *repeated* pair - see its doc. That the two floors landed at different lengths
-//! (5 and 8) is the return on having kept them as separate constants: no single floor could have
-//! expressed both measurements, and each pole pair keeps ids that are genuinely identical code on both
-//! of its arms.
+//! from 56 - on two independent pairs). The fourth, `contains`' ceiling 48, waited longest: the two
+//! screening rounds that first read 4 %-ahead at 48 ran on an instrument whose widest same-shape band
+//! was 17.5 %, and it moved only when a repeated pair at the acceptance bar - two legs per arm, own
+//! control at 0.06-0.08 % median - could see a 4 % difference at all. See its doc for that history.
+//! That the two floors landed at different lengths (5 and 8) is the return on having kept them as
+//! separate constants: no single floor could have expressed both measurements, and each pole pair keeps
+//! ids that are genuinely identical code on both of its arms.
 //!
 //! "Can be" is load-bearing. The first version of this module wrote the scan as an ordinary Rust loop
 //! and claimed in this comment that it was a chain of vector compares. Nobody had checked, and the
@@ -132,27 +133,34 @@ fn level() -> Level {
 
 /// Elements at or below this length: `contains` scans with [`any_eq`] instead of asking core's search.
 ///
-/// **32, which is the value `main`-equivalent behaviour gives in this band, and the honest reason is that
-/// nothing has separated 33..=56 from the instrument floor.** The round-7 pole pair (`opt-lin0-r7` = never
-/// scan, `opt-linhuge-r7` = always scan, sealed campaign `a2a3a5`, rig `c557180b`, M=5/S=50, one leg each)
-/// reads the scan as 4 % ahead at 48 and 1.5 % behind at 56. The round-8 pair (`opt-lin0-r8`/
-/// `opt-linhuge-r8` at `897a27f`, same campaign) reproduced that shape - 0.958 at 48, 1.014 at 56 - so
-/// the curve is not a one-hour artifact; what two screening rounds have not done is give each arm a
-/// second independent leg at the acceptance bar, which is what this number needs before it moves.
-/// An earlier commit of this branch took that as
-/// a crossing and shipped 48; it should not have, because a 4 % reading has to be compared with how far
-/// this instrument moves when *nothing differs*, and the widest same-shape band measured in this series is
-/// 6.5 % median / 17.5 % worst (`tmp/pole-ctl.py opt-bl0-r6c opt-blhuge-r6c bl`, 28 ids where both arms
-/// scan). Under that bar, "4 % ahead at 48, 1.5 % behind at 56" is a flat line, and a constant read off it
-/// is a coin flip dressed as a crossing.
+/// **48, measured at the acceptance bar by a repeated pair carrying its own control.** The round-9 poles
+/// (`opt-lin0-r9a`/`opt-linhuge-r9a` and `opt-lin0-r9b`/`opt-linhuge-r9b`, series `aops-r14`, rig `785cde14`,
+/// M=20/S=100/settle=75, two independent legs per arm; ratio below = scan-side ns over never-scan-side ns,
+/// so a win for the scan is *below* 1 - the `lin0` arm forces this constant to 0, the `linhuge` arm to
+/// `ARRAY_LIMIT`) read the scan ahead at every ladder length through 48 - 0.821/0.820 at 36, 0.858/0.859 at
+/// 40, **0.957/0.958 at 48** (rep a/rep b) - and behind from 56 on: 1.014/1.019 at 56, 1.021/1.020 at 72,
+/// 1.155/1.156 at 88, 1.289/1.290 at 104. The bar was that pair's own identical-code control - 24
+/// `array_rank` ids, same code both arms - read per rep (median 0.06 %/max 0.71 %; median 0.08 %/max
+/// 1.61 %) and decided on the *worse* rep: 1.61 %. The 48 rows win at 2.7x that bar in both reps, and the
+/// rule fixed before the legs ran was "largest ladder length whose ratio beats 1 - band in both reps, else
+/// 32 stays" - so 48 it is. Re-derive from disk: `python3 tmp/pole-ctl.py opt-lin0-r9a opt-linhuge-r9a lin`
+/// and the same with the `-r9b` pair; take the last `array_threshold/contains` length clearing the worse
+/// rep's band.
 ///
-/// Two things are true at once and both belong here. The pair's *own* control - its 21 `array_rank` ids,
-/// identical code on both arms - agrees to 0.20 % worst (`tmp/pole-ctl.py opt-lin0-r7 opt-linhuge-r7 lin`),
-/// which is the tightest reading of "nothing differs" available from those legs and would make 4 % look
-/// separable; the wider band comes from different legs. That disagreement between bands is not a licence to
-/// pick the flattering one. It says the two legs' noise floors are not the same quantity, and until a
-/// repeated pair says which one applies at these lengths, the constant stays where a wrong answer cannot
-/// cost anything: at 32, lengths 33..=56 do what `main` does.
+/// The lengths the ladder did not probe - 49..=55 - now scan on the strength of the bracket: 48 wins and 56
+/// loses, and the policy boundary is drawn at the last measured win. That is an interpolation and says so;
+/// a probe at 52 would be the way to stop guessing inside the bracket.
+///
+/// History, because this number moved late and a reader should know why it waited. Both screening rounds on
+/// the earlier instrument (rig `c557180b`, campaign `a2a3a5`, M=5/S=50) - `opt-lin0-r7`/`opt-linhuge-r7` at
+/// `f9209340` and `opt-lin0-r8`/`opt-linhuge-r8` at `897a27f` - already read 0.958 at 48 and 1.014 at 56,
+/// the same shape as round 9; it stayed at 32 while that was all there was, because the widest same-shape
+/// band measured anywhere in that series was 6.5 % median / 17.5 % worst (the old `bl` legs,
+/// `tmp/pole-ctl.py opt-bl0-r6c opt-blhuge-r6c bl`), and a 4 % reading under a 17.5 % ceiling is a coin
+/// flip dressed as a crossing. An earlier commit of this branch shipped 48 off that reading and retracted
+/// it. What round 9 added was not a bigger number - it is the same 4 % - but a repeated pair at the
+/// acceptance bar whose own 24-id control came back at 0.06-0.08 % median, i.e. an instrument that could
+/// actually see 4 %. The number did not move; the resolution did.
 ///
 /// The scan's own wins inside the window are not in question - see [`contains`] for those, and note they
 /// are 8 %-24 %, an order of magnitude above any band here.
@@ -160,7 +168,7 @@ fn level() -> Level {
 /// Setting it to 0 forces core's search everywhere, which is what the crossover measurement does to get the
 /// other curve; setting it to `ARRAY_LIMIT` forces the scan everywhere and costs 20.5x at len 4096, which is
 /// what the other pole measured.
-const LINEAR_SEARCH_MAX: usize = 32;
+const LINEAR_SEARCH_MAX: usize = 48;
 
 /// Elements at or above this length: `contains` is allowed to scan at all. Below it, core's search.
 ///
@@ -1118,7 +1126,7 @@ mod tests {
         /// `len % 8` *is* the scan's tail width, so drawing the length from 8..=72 covers each width 1..=7
         /// eight times over rather than leaving the partial vector to chance - a random-length array can
         /// happily be a whole number of vectors every time, which is the case that cannot fail. The range
-        /// also straddles both scan windows (`contains` 5..=32, `rank` 8..=40), and `any_eq`/`count_le` are
+        /// also straddles both scan windows (`contains` 5..=48, `rank` 8..=40), and `any_eq`/`count_le` are
         /// called directly as well as through the dispatchers, so a tail wrong by one lane shows up as a
         /// `rank` wrong by one on every key at every length - not as a rare miscount, and not only where
         /// the current policy happens to route. Probes are anchored on the last eight elements - the region
