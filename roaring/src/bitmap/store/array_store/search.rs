@@ -37,8 +37,16 @@
 //! `fearless_simd`, the way `super::vector` does, is the version whose vector claim is in the object
 //! file rather than in prose.
 //!
-//! SVE2 kernels for the same operations live beside this module and are reached only through a
-//! runtime check; whatever is not SVE2 stays correct on a CPU with no SVE at all.
+//! The vector kernels here are NEON/AdvSIMD at a fixed 128 bits, not SVE. `fearless_simd` 1.3.0 has
+//! no SVE backend at all: its `aarch64` module exports only `Neon` (`fearless_simd-1.3.0/src/lib.rs`
+//! 256-259), and `Level::new()` on any non-x86 target returns `Level::baseline()` under the crate's own
+//! comment "targets other than x86 do not perform any runtime detection" (465-469). On aarch64
+//! `baseline()` is `Neon` when the target has `neon` and `Fallback` when it does not (688-694), so the
+//! vector-versus-scalar choice is made at COMPILE time from target features and the CPU is never
+//! probed. That is exactly what makes a SIGILL impossible: a target without `neon` compiles the
+//! `Fallback` implementation of the same traits, which is plain Rust. It also fixes the width —
+//! `u16x8`, eight `u16` per register — which is why the tails below overlap by eight lanes and the
+//! chunk loop steps by eight. (x86 is the one arch `fearless_simd` really does detect at runtime.)
 
 use fearless_simd::prelude::*;
 use fearless_simd::{dispatch, u16x8, Level};
@@ -46,10 +54,12 @@ use fearless_simd_macros::simd;
 
 /// The SIMD level to scan at, chosen the way `super::vector` chooses it.
 ///
-/// Under `std` this is runtime-detected and cached by `fearless_simd`; without `std` there is nothing
-/// to detect against, so the baseline level is what a `no_std` build can promise. Either way the
-/// scalar path stays correct: the fallback level implements the same traits in plain Rust, so a CPU
-/// with no vector unit at all runs the same code as the baseline build rather than faulting.
+/// On x86 `fearless_simd` detects the level at runtime and caches it. On aarch64 there is nothing to
+/// detect: `Level::new()` returns `Level::baseline()`, and on that arch `baseline()` is decided by the
+/// target's own `neon` feature (module docs, with the crate's lines). `no_std` cannot detect anything
+/// either, so it asks for `baseline()` directly and gets precisely what its target features promise.
+/// Either way the scalar path stays correct, because the fallback level implements the same traits in
+/// plain Rust — a build without vector support runs that, rather than faulting.
 #[inline]
 fn level() -> Level {
     #[cfg(feature = "std")]
