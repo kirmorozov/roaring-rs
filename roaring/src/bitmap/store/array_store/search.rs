@@ -28,21 +28,40 @@
 //!                           4096        2180.3            699.8           3.12x
 //! ```
 //!
-//! (M=5/S=50, one leg each: screening grade, so the claim is the shape and not the ns. `present` and
-//! `array_rank/rank` show the same ratios.) The hand-written kernel lost at *every* length above the scan
-//! threshold, by three- to fourfold, and there was no interval in which it won -- which is exactly what a
-//! threshold constant exists to find, and the reason both it and the kernel are gone.
+//! (`present` and `array_rank/rank` show the same ratios.) The hand-written kernel lost at *every* length
+//! above the scan threshold, by three- to fourfold, and there was no interval in which it won -- which is
+//! exactly what a threshold constant exists to find, and the reason both it and the kernel are gone.
 //!
-//! The mechanism is in `core`'s own source, and it is worth reading before writing another one. Core's
-//! loop is the same shape as the deleted one -- `while size > 1`, `half = size / 2`, a select on `base` --
-//! with one thing added: the select goes through [`core::hint::select_unpredictable`], whose stated
-//! purpose is that "binary search interacts poorly with branch prediction". That hint exists because LLVM
-//! otherwise turns such a select back into a branch when it believes the branch predictable, and a branch
-//! on an unpredictable key is the mispredict storm the form was written to avoid -- about 3.5 mispredicts
-//! a probe at len 128, at mispredict scale, which is the 4x above. The deleted kernel was not a worse
-//! algorithm; it was the same algorithm without the one annotation that keeps it branchless, and the
-//! standard library has carried that annotation since 1.88. A second copy of it would have to earn its
-//! keep with a win, and it did not.
+//! Those numbers are one leg per arm, so what makes them a fact rather than a bad hour on the box is the
+//! control inside the same pair: at the 28 ids where the two arms select *the same shape* -- every length
+//! at or below the scan threshold, where both legs scan -- they measure 0.99x to 1.08x of each other
+//! (worst 1.175x, `present/8`), while at the 14 ids where the arms differ every one is 2.7x-4.3x. A pair
+//! that agrees to 7% on identical code and disagrees by 4x on different code is measuring the difference.
+//! (`tmp/pole-ctl.py` prints this split; it is the first thing to run on any pole pair.)
+//!
+//! What is *not* known is why, and the obvious story is wrong. The obvious story is that a hand-written
+//! select gets re-branched by LLVM while core's does not, because core routes its select through
+//! [`core::hint::select_unpredictable`], whose stated purpose is that "binary search interacts poorly with
+//! branch prediction". An earlier version of this doc said exactly that. It is false, and the disproof is
+//! eight lines of assembly: compiled for aarch64 (`tmp/out/asm-probe-aarch64.s`, and the two arms' own
+//! `ArrayStore::contains` in `tmp/out/asm-target-{bl0,blhuge}/`), the deleted kernel and core's search are
+//! the same branchless loop --
+//!
+//! ```text
+//!   core   lsr / add / sub / ldrh / cmp / csel base / cmp / b.hi        (8 instructions)
+//!   deleted lsr / add / sub / ldrh / cmp / csel half / cmp / add base / b.hi   (9, one extra add)
+//! ```
+//!
+//! Both select on `csel`, neither branches on the key, and neither calls anything. The only structural
+//! difference is one extra `add` in the deleted kernel's loop-carried chain -- the `(mid < key) * half`
+//! form needs a multiply-or-select *and* an add where core's select needs one select -- which is worth
+//! maybe 15 % at these lengths, not 300 %. So the gap is real, it is reproducible, and its mechanism is
+//! not established; the remaining candidates are front-end (the longer body not staying resident the way
+//! core's does) and how well each probe overlaps its neighbours in the OoO window, neither of which has
+//! been tested here. Saying "core's search won" is supported. Saying "because branchless" was not, and a
+//! future editor should not treat the deleted kernel's shape as the reason: on this box, at these lengths,
+//! a hand-written branchless search lost to core's structurally identical one for a reason nobody has
+//! pinned down, which is a bad trade for maintaining a second copy of it either way.
 //!
 //! Two consequences to keep in mind while editing this file. `is_subset`/`is_disjoint`'s skip paths search
 //! as well, once per element of the short side, and they now use core's kernel like everything else; the
@@ -52,12 +71,13 @@
 //!
 //! # The vector-length question
 //!
-//! At the lengths an array container actually holds (up to `ARRAY_LIMIT`, so at most 8 KiB of
-//! L1-resident `u16`s) a linear scan can be competitive with a binary search: the scan is a chain of
-//! independent compares, while a binary search pays one *dependent* load per level. Which one wins is a
-//! crossover, not a style choice, so two shapes exist here and the constants say where the measured
-//! crossing is: a scan below [`LINEAR_SEARCH_MAX`]/[`RANK_LINEAR_MAX`], and the standard library's search
-//! above it.
+//! "Can be" is load-bearing, and where it isn't is measured. A linear scan beats a binary search in a
+//! window and loses outside it at *both* ends: too short and there is no vector to compare eight-wide, so
+//! the scan is a loop over one or two elements where core's search is a couple of instructions; too long and
+//! it is reading the whole container to answer one yes/no. Two constants per operation say where the window
+//! is - [`LINEAR_SEARCH_MIN`]..=[`LINEAR_SEARCH_MAX`] for `contains`,
+//! [`RANK_LINEAR_MIN`]..=[`RANK_LINEAR_MAX`] for `rank` - and each end has its own measurement, because the
+//! two operations' crossings do not land in the same place.
 //!
 //! "Can be" is load-bearing. The first version of this module wrote the scan as an ordinary Rust loop
 //! and claimed in this comment that it was a chain of vector compares. Nobody had checked, and the
@@ -100,22 +120,79 @@ fn level() -> Level {
     return Level::baseline();
 }
 
-/// Elements at or below this length: `contains` scans the array with independent compares instead
-/// of binary searching it. Measured on the DGX Spark (see the commit that set it); at these lengths
-/// the scan is a couple of vector compares with no dependency chain, while a binary search pays one
-/// dependent load per level.
+/// Elements at or below this length: `contains` scans with [`any_eq`] instead of asking core's search.
 ///
-/// Setting it to 0 forces the binary search everywhere, which is what the crossover measurement
-/// does to get the other curve.
-const LINEAR_SEARCH_MAX: usize = 32;
+/// The value is the top of a measured window, and the window has two ends because the scan loses at *both*
+/// of them. From the sealed campaign `a2a3a5`'s round-7 pole pair (`opt-lin0-r7` = never scan, `opt-linhuge-r7`
+/// = always scan, same bench file, same 1024-key pool, one leg each; `tmp/pole-ctl.py` prints it) - ratio is
+/// scan over search, so below 1.0 the scan wins:
+///
+/// ```text
+///   len     1    2    3    7    8    9   15   16   31   36   40   48   56   64   72   88  104  128
+///   ratio 1.77 1.28 1.09 0.89 0.92 0.76 0.76 0.91 0.84 0.81 0.87 0.96 1.01 1.12 1.02 1.15 1.29 1.52
+/// ```
+///
+/// The control for that pair is its own `array_rank` ids, where both arms select the same shape: 21 of them,
+/// agreeing to a **0.20 %** worst case. Every ratio above is far outside that.
+///
+/// The top crossing sits between 48 (scan still 4 % ahead) and 56 (search 1.5 % ahead), so 48 is the last
+/// length with a measured win and the value that ships. The bottom crossing is [`LINEAR_SEARCH_MIN`].
+///
+/// Setting it to 0 forces core's search everywhere, which is what the crossover measurement does to get the
+/// other curve; setting it to `ARRAY_LIMIT` forces the scan everywhere and costs 20.5x at len 4096, which is
+/// what the other pole measured.
+const LINEAR_SEARCH_MAX: usize = 48;
+
+/// Elements at or above this length: `contains` is allowed to scan at all. Below it, core's search.
+///
+/// This end of the window is not symmetric with the top and it was not assumed to be - it is the same pole
+/// pair, read at the small end, where the scan loses: **1.77x at len 1, 1.28x at 2, 1.09x at 3**, and then
+/// the scan is ahead again from 7 on (0.89x). Absolute, at len 1: 133.2 ns per 64 probes to scan against
+/// 75.3 ns to search. That is 0.9 ns a probe of pure overhead, and it is the reason this constant exists:
+/// with only [`LINEAR_SEARCH_MAX`] in place, this branch was a *regression* against `main` at exactly the
+/// three lengths where a container is too short for either shape to matter, which is the kind of row that
+/// only shows up if someone actually benchmarks length 1.
+///
+/// Why the scan is the slower one there: below one vector there is nothing to compare eight-wide, so the
+/// scan is [`any_eq_scalar`]'s loop over one to three elements, and a short trip around a loop with an
+/// accumulator costs more than the two or three instructions core spends on a one-to-three element search.
+///
+/// 7 is where the measurement says the scan first wins. It is the floor that ships because every length
+/// below it is measured or bounded by a measured neighbour on the losing side; lengths 4, 5 and 6 have no
+/// point of their own yet, so they take the search. The `array_threshold` group now samples 4, 5 and 6, and
+/// if they come back on the scan's side this constant goes down to meet them.
+///
+/// Nothing in the test suite can tell you whether 7 is the right number here - both shapes are correct at
+/// every length, which is the point of a perf threshold - so `scan_and_search_agree_at_every_length` pins
+/// the weaker thing that has to hold for the number to be movable at all: that the two shapes never disagree
+/// about an answer. The number itself is the bench's business.
+const LINEAR_SEARCH_MIN: usize = 7;
 
 /// Like [`LINEAR_SEARCH_MAX`], for `rank`, which counts rather than finds: a scan there is a
-/// compare-and-accumulate over the whole array, so it stays ahead of a binary search to a slightly
-/// larger length. How far ahead is measured, not assumed: `array_rank/rank` scan against core's search
-/// reads 151.9 / 200.6 at len 8, 181.8 / 244.2 at 16 and 266.2 / 290.7 at 31 -- scan ahead -- and 392.4 /
-/// 339.4 at 64, where it is behind. So the crossing is between 31 and 64 and the 64 below is one pole too
-/// far; round 7's `rank0`/`rankhuge` legs at the lengths in `THRESHOLD_SIZES` set the value that ships.
+/// compare-and-accumulate over the whole array rather than a search for one answer, so it stays ahead of a
+/// binary search to a slightly larger length.
+///
+/// The 64 is the pre-existing value and it is still provisional: the round-6 read put the crossing inside
+/// `(31, 64)` - `array_rank/rank` scan against core's search at 0.75x-0.92x through len 31 and 1.16x behind
+/// at 64 - but those legs ran while the "search" arm was this module's hand-written kernel, which the same
+/// campaign then showed was 2.7x-4.3x slower than core's above the scan threshold. A crossing read against
+/// a kernel that is no longer in the comparison is that kernel's crossing, so the `rank0`/`rankhuge` legs
+/// are being re-taken on this code, at the `array_threshold` lengths, and that pair sets the value that
+/// ships. Until it does, nothing here claims a `rank` number.
 const RANK_LINEAR_MAX: usize = 64;
+
+/// [`LINEAR_SEARCH_MIN`]'s counterpart for `rank`.
+///
+/// Deliberately a separate constant rather than one shared floor: the two policies are swept independently
+/// (`rankhuge` forces this one to 0, `linhuge` forces [`LINEAR_SEARCH_MIN`]), and sharing would mean the
+/// `lin` pair's control - its `array_rank` ids, which are supposed to be identical code on both arms -
+/// quietly differs at the short lengths, which is precisely the thing that makes a pole pair unreadable.
+///
+/// The value is taken from the `contains` measurement rather than from `rank`'s own: `count_le_scalar` is
+/// `any_eq_scalar` with `+` instead of `|`, so the cost being avoided is the same loop, and `rank`'s own
+/// short-length leg is what replaces it. It is above 3 for the same reason and is expected to move with the
+/// round-8 `rank` legs.
+const RANK_LINEAR_MIN: usize = 7;
 
 /// If one side is more than this many times longer than the other, `is_subset`/`is_disjoint` binary
 /// search the short side's elements in the long one (skipping along it) instead of merging through
@@ -127,12 +204,10 @@ const GALLOP_THRESHOLD: usize = 64;
 
 /// The first index of `array` whose value is >= `key`, or `array.len()`.
 ///
-/// [`slice::partition_point`], not a hand-written search. The measurement that decided it is in the module
-/// doc; the short version is that core's loop is the same shape as the kernel it replaced plus
-/// [`core::hint::select_unpredictable`] on the select, which is what keeps it from being turned back into
-/// a branch, and it was three to four times faster at every length above the scan threshold. The predicate
-/// is `<` rather than `<=` because this is the *inclusive* lower bound: the first element that is not less
-/// than `key`.
+/// [`slice::partition_point`], not a hand-written search: the module doc has the measurement and the
+/// control that backs it, and the asm showing that the two loops were the same shape to within one `add`.
+/// The predicate is `<` rather than `<=` because this is the *inclusive* lower bound: the first element
+/// that is not less than `key`.
 #[inline]
 pub(crate) fn lower_bound(array: &[u16], key: u16) -> usize {
     array.partition_point(|&value| value < key)
@@ -141,9 +216,17 @@ pub(crate) fn lower_bound(array: &[u16], key: u16) -> usize {
 /// The number of elements of `array` that are <= `key`, i.e. the first index whose value is > `key`.
 ///
 /// As [`lower_bound`], with `<=`. A container holds no duplicates, so this is the insertion point plus one
-/// when `key` is present -- and unlike computing the insertion point and then testing the element there,
-/// it is one search and no second dependent load. `rank` depends on that: the version that searched and
-/// then re-loaded measured 1.23x to 1.28x over `head` at len 512..4096 for what is one extra `ldr`.
+/// when `key` is present -- and unlike computing the insertion point and then testing the element there, it
+/// is one search with no second dependent load, which is the point of this function existing.
+///
+/// What that second load cost, measured on the sealed campaign `a2a3a5`'s `head-r6`/`opt-r6` pair (the
+/// pre-`partition_point` code, which searched for the insertion point and then read the element at it), per
+/// 64 probes against the same 1024-key pool: **1.231x-1.278x over `head`** for `contains` at len
+/// 512/2048/4096, and **1.043x-1.086x** for `rank` at the same lengths. The two differ because `contains`
+/// paid the load *and* a compare whose answer it then returned, while `rank` only needed the index; both
+/// were pure overhead, and `head` - which asks `binary_search` for a `Result` and reads its discriminant -
+/// never paid either. `contains` above the threshold now does exactly what `head` does, and `rank` is one
+/// `partition_point`.
 #[inline]
 pub(crate) fn upper_bound(array: &[u16], key: u16) -> usize {
     array.partition_point(|&value| value <= key)
@@ -151,10 +234,13 @@ pub(crate) fn upper_bound(array: &[u16], key: u16) -> usize {
 
 /// Whether `key` occurs in `array`, by scanning.
 ///
+/// Which lengths reach this is [`contains`]'s decision, not this function's: the scan is policy inside
+/// [`LINEAR_SEARCH_MIN`]..=[`LINEAR_SEARCH_MAX`] and core's search outside it.
+///
 /// Dispatched like the rest of this module's vector code: one `Level` lookup, then the generic body
 /// compiled for that level's target features. See [`any_eq_impl`] for why the loop is written as lane
-/// compares feeding an accumulator rather than as a Rust-level `||`, and [`any_eq_scalar`] for why the
-/// lookup is skipped entirely below one vector.
+/// compares feeding an accumulator rather than as a Rust-level `||`, and [`any_eq_scalar`] for what happens
+/// below one vector, where the lookup would be the whole cost.
 #[inline]
 pub(crate) fn any_eq(array: &[u16], key: u16) -> bool {
     if array.len() < 8 {
@@ -225,20 +311,25 @@ fn any_eq_impl<S: Simd>(simd: S, array: &[u16], key: u16) -> bool {
 
 /// Whether `key` occurs in `array`, for arrays too short to contain a whole vector.
 ///
-/// This is a length gate, not a value gate: `any_eq` asks it once per call, on a quantity the caller's
-/// loop does not change, so it predicts perfectly. What it buys is the way *in*. Going through
-/// [`dispatch`] to discover that there is nothing to vectorize costs about as much as the scan itself at
-/// these lengths - `array_contains/present/1` read 153.2 ns and `array_rank/rank/1` 216.9 ns on the
-/// sealed campaign's committed leg against `head`'s 75.2 and 108.2, at a length where the actual work is
-/// one compare.
+/// Reached only from [`any_eq`], and `any_eq` is reached only from [`contains`], whose window starts at
+/// [`LINEAR_SEARCH_MIN`] = 7 - so today this runs at exactly one length, 7, and the rest of it is what a
+/// shorter window would put back in. Its measured history is the reason the window has a bottom: as the
+/// policy for *every* length below [`LINEAR_SEARCH_MAX`], this fold lost to core's search at the shortest
+/// lengths - **1.77x at len 1, 1.28x at 2, 1.09x at 3** (133.2 ns against 75.3 at len 1, per 64 probes, the
+/// round-7 pole pair with its 0.20 % control) - and won from 7 up. A fold over one element is a loop; a
+/// search over one element is not.
+///
+/// What it does beat is going through [`dispatch`] to discover there is nothing to vectorize: that lookup
+/// alone cost about as much as the scan, which is how `array_contains/present/1` came to read 153.2 ns and
+/// `array_rank/rank/1` 216.9 ns on the sealed campaign's committed leg against `head`'s 75.2 and 108.2.
 ///
 /// The fold is `|`, not `||`, for the same reason the vector loop is: the value of each compare is wanted
-/// and the control flow is not. This is also where the scan's original bug report belongs - the pre-history
-/// is that `remainder.contains(&key)` stood here, on the argument that seven scalar compares are cheaper
-/// than building a mask, and `array_contains/present` cost **502.3 ns at len 7** against **119.7 ns at
-/// len 8** (round-1 screening figures, one leg; the shape is the claim, and it is a time that tracks the
-/// tail's length rather than the array's). A fold removes the branch; the overlapping-vector trick that
-/// removed it above 8 could not, because below 8 there is no full vector to overlap.
+/// and the control flow is not. The pre-history is that `remainder.contains(&key)` stood here, on the
+/// argument that seven scalar compares are cheaper than building a mask, and `array_contains/present` cost
+/// **502.3 ns at len 7** against **119.7 ns at len 8** (round-1 screening figures, one leg; the shape is the
+/// claim, and it is a time that tracks the tail's length rather than the array's). A fold removes the
+/// branch; the overlapping-vector trick that removed it above 8 could not, because below 8 there is no full
+/// vector to overlap.
 #[inline]
 fn any_eq_scalar(array: &[u16], key: u16) -> bool {
     debug_assert!(array.len() < 8);
@@ -246,11 +337,14 @@ fn any_eq_scalar(array: &[u16], key: u16) -> bool {
 }
 
 /// How many elements of `array` are <= `key`, by scanning and accumulating.
+///
+/// The window that decides whether this runs at all is [`rank`]'s, through [`RANK_LINEAR_MIN`] and
+/// [`RANK_LINEAR_MAX`].
 #[inline]
 pub(crate) fn count_le(array: &[u16], key: u16) -> usize {
-    // Same length gate as [`any_eq`], same reason: at these lengths the `Level` lookup is the cost, not
-    // the compare. `rank` reaches this path for every key at `len <= RANK_LINEAR_MAX`, so it pays that
-    // lookup on every probe - `array_rank/rank/1` measured 216.9 ns against `head`'s 108.2.
+    // Same length gate as [`any_eq`], same reason: below one vector there is nothing to compare eight-wide
+    // and the `Level` lookup costs more than the compares it protects. It is a gate on `array.len()`, which
+    // the caller's loop does not change, so unlike the branch [`any_eq_impl`] removed it predicts perfectly.
     if array.len() < 8 {
         return count_le_scalar(array, key);
     }
@@ -339,15 +433,17 @@ fn scan_tail_le<S: Simd>(
 
 /// Whether `key` is in the sorted `array`.
 ///
-/// Two shapes, chosen by length: a scan at or below [`LINEAR_SEARCH_MAX`], core's search above. The scan
-/// is the hand-written part and it is the win -- 106.0 ns against 149.1 at len 8 and 138.3 against 179.9
-/// at 16, per 64 probes, in the sealed campaign's committed legs -- and above the threshold there is
-/// nothing to win: `head`'s `binary_search(..).is_ok()` is what runs there, because the version that
-/// searched for an insertion point and then re-loaded the element to test it cost 1.23x to 1.28x over
-/// `head` at len 512..4096 for one extra `ldr`.
+/// Two shapes, chosen by length: the scan inside the window [`LINEAR_SEARCH_MIN`]..=[`LINEAR_SEARCH_MAX`],
+/// core's search outside it. The scan is the hand-written part and inside the window it wins - **137.1 ns
+/// against 149.0 at len 8 and 165.4 against 180.0 at len 16**, per 64 probes, from the round-7 pole pair
+/// whose identical-code control is 0.20 % - and outside it there is nothing to win: below
+/// [`LINEAR_SEARCH_MIN`] core's search is 1.09x-1.77x cheaper on a container too short to hold a vector, and
+/// above the top `head`'s `binary_search(..).is_ok()` is what runs, because the version that searched for an
+/// insertion point and then re-loaded the element to test it cost 1.23x-1.28x over `head` at len 512..4096
+/// for one extra `ldr` (see [`upper_bound`]).
 #[inline]
 pub(crate) fn contains(array: &[u16], key: u16) -> bool {
-    if array.len() <= LINEAR_SEARCH_MAX {
+    if (LINEAR_SEARCH_MIN..=LINEAR_SEARCH_MAX).contains(&array.len()) {
         return any_eq(array, key);
     }
     array.binary_search(&key).is_ok()
@@ -355,11 +451,14 @@ pub(crate) fn contains(array: &[u16], key: u16) -> bool {
 
 /// The number of elements of the sorted `array` that are <= `key`.
 ///
-/// Shapes as in [`contains`], with [`count_le`] as the scan and [`upper_bound`] (one `partition_point`,
-/// no second load) above [`RANK_LINEAR_MAX`].
+/// Shapes as in [`contains`], with [`count_le`] as the scan inside
+/// [`RANK_LINEAR_MIN`]..=[`RANK_LINEAR_MAX`] and [`upper_bound`] (one `partition_point`, no second load)
+/// outside it. The window is its own pair of constants rather than `contains`' because the two crossings
+/// are measured separately and do not land in the same place; see each constant's doc for what is and is not
+/// measured yet.
 #[inline]
 pub(crate) fn rank(array: &[u16], key: u16) -> u64 {
-    if array.len() <= RANK_LINEAR_MAX {
+    if (RANK_LINEAR_MIN..=RANK_LINEAR_MAX).contains(&array.len()) {
         return count_le(array, key) as u64;
     }
     upper_bound(array, key) as u64
@@ -572,11 +671,18 @@ mod tests {
 
     /// Lengths every per-length test must cover: around zero, around each vector length, around
     /// each power of two, and around each constant that switches algorithm. The lengths at which a
-    /// kernel is most likely to be wrong are the ones where it stops being used.
+    /// kernel is most likely to be wrong are the ones where it stops being used - which since the scan
+    /// became a window means both ends of it, so the MIN constants are in the list next to the MAX ones.
     fn interesting_lengths() -> Vec<usize> {
         let mut lens =
             vec![0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129];
-        for &threshold in &[LINEAR_SEARCH_MAX, RANK_LINEAR_MAX, GALLOP_THRESHOLD] {
+        for &threshold in &[
+            LINEAR_SEARCH_MAX,
+            LINEAR_SEARCH_MIN,
+            RANK_LINEAR_MAX,
+            RANK_LINEAR_MIN,
+            GALLOP_THRESHOLD,
+        ] {
             for delta in 0..3usize {
                 lens.extend(threshold.saturating_sub(delta)..=threshold + delta);
             }
@@ -739,6 +845,45 @@ mod tests {
                     count_le(&array, probe),
                     array.iter().filter(|&&v| v <= probe).count(),
                     "count_le len {len} edge probe {probe}"
+                );
+            }
+        }
+    }
+
+    /// The scan and the search must agree with *each other* at every length, not only with the reference.
+    ///
+    /// This is the property that makes the scan windows tunable at all. No test can pin the *value* of
+    /// [`LINEAR_SEARCH_MIN`], [`LINEAR_SEARCH_MAX`], [`RANK_LINEAR_MIN`] or [`RANK_LINEAR_MAX`]: both shapes
+    /// are correct at every length, so deleting a gate changes no assertion and a wrong window is caught by
+    /// the bench and nowhere else - which is exactly why those four constants carry measurements instead of
+    /// comments. What a test *can* pin is the precondition for letting them move: that choosing between the
+    /// two shapes is a choice of speed only. If a refactor ever makes `any_eq` and `contains` disagree about
+    /// a key, or `count_le` and `rank` disagree about a count, this dies at the boundary lengths (47/48/49
+    /// and 63/64/65 are the window edges as they stand, 6/7 the floor) rather than shipping a policy that
+    /// answers a `contains` differently depending on how long the container happens to be.
+    #[test]
+    fn scan_and_search_agree_at_every_length() {
+        for &len in &interesting_lengths() {
+            let array = spread(len, 0);
+            let mut probes: Vec<u16> = vec![0, 1, 6, 7, 8, 47, 48, 49, 63, 64, 65, u16::MAX];
+            if len > 0 {
+                probes.extend([array[0], array[len / 2], array[len - 1]]);
+                probes.extend([
+                    array[0].saturating_sub(1),
+                    array[len / 2].saturating_sub(1),
+                    array[len - 1].saturating_add(1),
+                ]);
+            }
+            for &probe in &probes {
+                assert_eq!(
+                    contains(&array, probe),
+                    any_eq(&array, probe),
+                    "contains and any_eq disagree: len {len}, key {probe}"
+                );
+                assert_eq!(
+                    rank(&array, probe),
+                    count_le(&array, probe) as u64,
+                    "rank and count_le disagree: len {len}, key {probe}"
                 );
             }
         }

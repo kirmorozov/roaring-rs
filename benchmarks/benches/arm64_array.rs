@@ -379,16 +379,22 @@ fn contains(c: &mut Criterion) {
 /// now measures two lengths of core's search against each other, which is nothing.
 ///
 /// So the seven points sit between the last length the scan wins and the first it clearly loses, at
-/// spacing fine enough to place two constants at once (`LINEAR_SEARCH_MAX`, whose crossing is the same
-/// region, and `RANK_LINEAR_MAX`, whose data puts it in `(31, 64)`). 31, 64 and 128 come from `SIZES`, so
-/// the full curve the two poles read is 31, 36, 40, 48, 56, 64, 72, 88, 104, 128.
+/// spacing fine enough to place the top of the window (`LINEAR_SEARCH_MAX`, crossing measured between 48
+/// and 56) and, once `rank`'s own poles are re-run, `RANK_LINEAR_MAX` inside `(31, 64)`. 31, 64 and 128
+/// come from `SIZES`, so the full curve the two poles read is 31, 36, 40, 48, 56, 64, 72, 88, 104, 128.
+///
+/// **And three points at the other end of the window.** A scan loses at both ends - the round-7 `lin` poles
+/// read it 1.77x slower than core's search at len 1, 1.28x at 2 and 1.09x at 3, and ahead from 7 - so
+/// [`LINEAR_SEARCH_MIN`] and [`RANK_LINEAR_MIN`] need a crossing too, and `SIZES` jumps 3 -> 7 with nothing
+/// between. 4, 5 and 6 are the gap. They are cheap (three lengths x three shapes) and they are the only
+/// thing that can tell a floor of 4 from a floor of 7 rather than letting one be guessed.
 ///
 /// Why a group of its own instead of more entries in `SIZES`: cost is not free. `SIZES` multiplies across
-/// every group, including the acceptance rows, so buying seven points on one curve would make every future
+/// every group, including the acceptance rows, so buying ten points on one curve would make every future
 /// leg most again longer. As a group they cost their own ids and nothing else, they are filterable apart
 /// (`array_threshold` is not a substring of any other group, and no other group's filter matches them),
 /// and they stay out of the acceptance set.
-const THRESHOLD_SIZES: [usize; 7] = [36, 40, 48, 56, 72, 88, 104];
+const THRESHOLD_SIZES: [usize; 10] = [4, 5, 6, 36, 40, 48, 56, 72, 88, 104];
 
 /// The threshold curve itself: `contains` and `rank` at lengths where scan and search are close.
 ///
