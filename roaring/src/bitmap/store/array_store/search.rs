@@ -590,15 +590,54 @@ fn is_disjoint_skip(small: &[u16], large: &[u16]) -> bool {
     true
 }
 
-/// Lower bounds of four targets in one sorted array, interleaved so the searches overlap.
+/// Which [`lower_bounds`] body runs: 1 = the four-way interleaved kernel, 0 = four [`core`] searches.
 ///
-/// This is the inner loop of the skewed intersection: four independent branchless binary searches,
-/// which is where the four-way interleaving pays - the loads of the four lanes are independent, so
-/// the pipeline covers their latency for free.
+/// The interleaved kernel is the last hand-written search in this file, and until this constant existed its
+/// only defence was a description of itself: four independent searches whose loads the out-of-order window
+/// can overlap, where core searches one key at a time. That is a true description of the code and it is not
+/// a measurement. This module has already watched one hand-written branchless search lose 2.7x-4.3x to
+/// core's *structurally identical* one (module doc, `tmp/out/asm-probe-aarch64.s`), which is precisely the
+/// argument for pricing a kernel you decided to keep instead of admiring it.
+///
+/// The rival is [`core`], per the other half of that retraction: a hand kernel measured against another hand
+/// kernel only says which of two authors optimised better. [`lower_bounds_core`] is four [`lower_bound`]s
+/// and [`lower_bound`] is [`slice::partition_point`] and nothing else.
+///
+/// The decision rule was written down before the legs ran, so it could not be negotiated afterwards: on the
+/// ids whose time *is* this function - `array_skewed_search`, and the skewed members of
+/// `array_intersect_ratio` / `array_intersection_skewed`, i.e. length ratio >= 64 and at least four elements
+/// on the short side, since `scalar::and_skewed` runs one call per four elements - **if the interleaved body
+/// does not beat core's by more than its own pair's identical-code control (the same legs' merge-path and
+/// draw ids, which this switch cannot reach), the kernel is deleted and this file keeps the four
+/// `partition_point`s.** Measuring nothing and keeping it is not an outcome. Read with
+/// `python3 tmp/pole-ctl.py LEG_INTERLEAVED LEG_CORE lb`.
+const LOWER_BOUNDS_INTERLEAVED: usize = 1;
+
+/// Lower bounds of four targets in one sorted array: the four answers to "first index whose value is >=
+/// `target`", one per lane of `targets`.
+///
+/// The body is [`LOWER_BOUNDS_INTERLEAVED`]'s choice, and both bodies are checked against each other by
+/// `hand_and_core_lower_bounds_agree`, so the constant is a perf dial and never a correctness one.
 ///
 /// `array` must not be empty.
 #[inline(always)]
 pub(crate) fn lower_bounds(array: &[u16], targets: [u16; 4]) -> [usize; 4] {
+    debug_assert!(!array.is_empty());
+    if LOWER_BOUNDS_INTERLEAVED == 1 {
+        lower_bounds_interleaved(array, targets)
+    } else {
+        lower_bounds_core(array, targets)
+    }
+}
+
+/// The interleaved body: four branchless binary searches advanced in lockstep, one per lane.
+///
+/// This is the inner loop of the skewed intersection, and the interleaving is its whole claim - the loads of
+/// the four lanes are independent, so the pipeline can cover their latency while each lane walks its own
+/// path down the array. Whether that claim pays against simply asking [`core`] four times is what
+/// [`LOWER_BOUNDS_INTERLEAVED`] exists to measure; the sentence above is the hypothesis, not the result.
+#[inline(always)]
+fn lower_bounds_interleaved(array: &[u16], targets: [u16; 4]) -> [usize; 4] {
     debug_assert!(!array.is_empty());
     let mut bases = [0usize; 4];
     let mut size = array.len();
@@ -619,6 +658,18 @@ pub(crate) fn lower_bounds(array: &[u16], targets: [u16; 4]) -> [usize; 4] {
         let last = unsafe { *array.get_unchecked(base) };
         base + (last < targets[lane]) as usize
     })
+}
+
+/// The same four answers, taken one at a time through [`core`]: one [`slice::partition_point`] per target.
+///
+/// This is the rival [`lower_bounds_interleaved`] is priced against, not a second shape to pick between on
+/// taste - see [`LOWER_BOUNDS_INTERLEAVED`] for the margin it has to win by to stay. The four searches are
+/// sequential here because that is what a slice offers; the interleaving in the other body is the thing
+/// under test, so this function must not grow any cleverness of its own, or the comparison stops being
+/// against core.
+#[inline(always)]
+fn lower_bounds_core(array: &[u16], targets: [u16; 4]) -> [usize; 4] {
+    core::array::from_fn(|lane| lower_bound(array, targets[lane]))
 }
 
 #[cfg(test)]
@@ -906,6 +957,57 @@ mod tests {
                     count_le(&array, probe) as u64,
                     "rank and count_le disagree: len {len}, key {probe}"
                 );
+            }
+        }
+    }
+
+    /// Both bodies of [`lower_bounds`] must return the same four indices, always.
+    ///
+    /// [`LOWER_BOUNDS_INTERLEAVED`] makes that a load-bearing property rather than a nicety: the arm that is
+    /// not compiled into the shipped library is the arm a leg runs when the campaign sweeps the constant, so
+    /// a wrong `lower_bounds_core` would make the measurement a measurement of a different program - the
+    /// oldest failure mode in this campaign, just moved from the linker into a `const`.
+    ///
+    /// Targets are built from the ends and the middle of each array rather than drawn at random, because the
+    /// interesting outputs are the ones at the boundaries: below the first element, above the last, and
+    /// exactly on each of them. `[0, 0, 0, 0]`-shaped lanes also matter, since a lane can pin a base and the
+    /// interleaved body keeps four bases in one loop-carried state.
+    #[test]
+    fn hand_and_core_lower_bounds_agree() {
+        for &len in &interesting_lengths() {
+            if len == 0 {
+                continue; // lower_bounds' contract is a non-empty array; `and_skewed` checks it first
+            }
+            let array = spread(len, 0);
+            let mid = array[len / 2];
+            let edges = [
+                0,
+                u16::MIN,
+                u16::MAX,
+                array[0],
+                array[0].saturating_sub(1),
+                mid,
+                mid.saturating_sub(1),
+                array[len - 1],
+                array[len - 1].saturating_add(1),
+            ];
+            for &lo in &edges {
+                for &hi in &edges {
+                    let targets = [lo, mid, hi, lo.min(hi)];
+                    let interleaved = lower_bounds_interleaved(&array, targets);
+                    let core_body = lower_bounds_core(&array, targets);
+                    for lane in 0..4 {
+                        assert_eq!(
+                            interleaved[lane], core_body[lane],
+                            "bodies disagree: len {len}, targets {targets:?}, lane {lane}"
+                        );
+                        assert_eq!(
+                            interleaved[lane],
+                            lower_bound_reference(&array, targets[lane]),
+                            "interleaved against reference: len {len}, targets {targets:?}, lane {lane}"
+                        );
+                    }
+                }
             }
         }
     }

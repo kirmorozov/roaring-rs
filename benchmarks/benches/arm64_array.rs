@@ -267,6 +267,16 @@ fn pair_subset_skewed(len: usize, rng: &mut Rng) -> Pair {
     Pair { a: bitmap(&sample(&all, 8, rng)), b: bitmap(&all) }
 }
 
+/// `b` is a fixed 4096-element container and `a` is `len` random elements of it.
+///
+/// [`pair_overlap_ratio`]'s shape with the long side long enough that the whole sweep stays on one side of
+/// `is_skewed`: at 4096 the ratio test (`min * 64 < max`) holds for every `len` below 64, so a length in
+/// [`skewed_search`] is a point on the search path rather than an accident of the ratio.
+fn pair_overlap_4096(len: usize, rng: &mut Rng) -> Pair {
+    let all = values(4096);
+    Pair { a: bitmap(&sample(&all, len, rng)), b: bitmap(&all) }
+}
+
 /// A random partition into two equal halves: disjoint by construction, and `a` and `b` are each other's
 /// complement, which is the `is_disjoint` true case at the same cardinality as the fixed version.
 fn pair_disjoint_true(len: usize, rng: &mut Rng) -> Pair {
@@ -698,6 +708,37 @@ fn intersection_len(c: &mut Criterion) {
     group.finish();
 }
 
+/// The `lower_bounds` probe: a short container drawn out of one fixed 4096-element container.
+///
+/// Every other group that reaches `scalar::and_skewed` does so incidentally. `array_intersect_ratio` fixes
+/// the long side at 1024, so its ratio crosses `is_skewed`'s 64 boundary at `len` 16 and only its four
+/// shortest rows are searches at all; `array_intersection_skewed` fixes the *short* side at 8 elements, so
+/// it is two four-key calls per operation at three lengths and nothing else. Neither can say whether
+/// interleaving four searches beats asking [`core`] four times as the number of interleaved lanes grows,
+/// which is the claim this group's namesake kernel makes.
+///
+/// So `len` is the number of lanes under test: `scalar::and_skewed` chunks the short side into groups of
+/// four, and `search::lower_bounds` runs once per group - `len`/4 calls, each with `min(len, 4)` lanes live.
+/// 4, 8, 16, 24, 32 and 48 are all skewed (48 * 64 = 3072 < 4096) and cover 1 to 12 groups.
+///
+/// **64 and 96 are in the list on purpose and they are not searches.** `64 * 64 = 4096` is not *less than*
+/// 4096, so those two rows take `vector::and` - same machine code whichever way the constant points. They
+/// are the pair's identical-code control at the same builder, the same pool and the same sizes as the test
+/// rows, next to the draw floors in `array_control` and `array_pair_control`; `tmp/pole-ctl.py` reads them
+/// that way. A control that shares the shape of the thing it prices is worth more than one borrowed from a
+/// different group.
+fn skewed_search(c: &mut Criterion) {
+    let mut group = c.benchmark_group("array_skewed_search");
+    for &small_len in &[4usize, 8, 16, 24, 32, 48, 64, 96] {
+        let mut seq =
+            PairSeq::new(small_len, 0x5A0E_0000 ^ (small_len as u64) << 32, pair_overlap_4096);
+        group.bench_function(BenchmarkId::new("4096_vs", small_len), |b| {
+            b.iter(|| black_box(seq.for_each(|p| p.a.intersection_len(&p.b))))
+        });
+    }
+    group.finish();
+}
+
 fn intersect_ratio(c: &mut Criterion) {
     // Where `intersect` should hand off from the vectorized merge to the skewed binary search. `b` is a
     // fixed 1024-element container and `a` shrinks, so the length ratio crosses the skewed threshold (64)
@@ -811,6 +852,7 @@ criterion_group!(
     intersection_len,
     intersection_pool,
     intersect_ratio,
+    skewed_search,
     pair_control,
     from_lsb0_bytes,
     next_many,
