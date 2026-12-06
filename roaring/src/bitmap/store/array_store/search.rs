@@ -76,8 +76,16 @@
 //! the scan is a loop over one or two elements where core's search is a couple of instructions; too long and
 //! it is reading the whole container to answer one yes/no. Two constants per operation say where the window
 //! is - [`LINEAR_SEARCH_MIN`]..=[`LINEAR_SEARCH_MAX`] for `contains`,
-//! [`RANK_LINEAR_MIN`]..=[`RANK_LINEAR_MAX`] for `rank` - and each end has its own measurement, because the
-//! two operations' crossings do not land in the same place.
+//! [`RANK_LINEAR_MIN`]..=[`RANK_LINEAR_MAX`] for `rank`.
+//!
+//! Those four numbers are not equally earned, and the docs say which is which in each case rather than
+//! leaving it to this paragraph: `contains`' floor rests on readings 1.28x-1.77x at the lengths it excludes
+//! (measured), its ceiling is deliberately left at the `main`-equivalent 32 because 33..=56 has not been
+//! separated from the instrument floor (not measured), `rank`'s ceiling is the pre-existing 64 awaiting a
+//! re-take against core's search (the readings that justified it were taken against a kernel since deleted),
+//! and `rank`'s floor is `contains`' floor borrowed across a different call path (not measured at all). The
+//! common property of the two floors is that below them the code does what `main` does, so an unmeasured
+//! floor costs a few percent at three lengths rather than shipping a regression.
 //!
 //! "Can be" is load-bearing. The first version of this module wrote the scan as an ordinary Rust loop
 //! and claimed in this comment that it was a chain of vector compares. Nobody had checked, and the
@@ -122,45 +130,50 @@ fn level() -> Level {
 
 /// Elements at or below this length: `contains` scans with [`any_eq`] instead of asking core's search.
 ///
-/// The value is the top of a measured window, and the window has two ends because the scan loses at *both*
-/// of them. From the sealed campaign `a2a3a5`'s round-7 pole pair (`opt-lin0-r7` = never scan, `opt-linhuge-r7`
-/// = always scan, same bench file, same 1024-key pool, one leg each; `tmp/pole-ctl.py` prints it) - ratio is
-/// scan over search, so below 1.0 the scan wins:
+/// **32, which is the value `main`-equivalent behaviour gives in this band, and the honest reason is that
+/// nothing has separated 33..=56 from the instrument floor.** The round-7 pole pair (`opt-lin0-r7` = never
+/// scan, `opt-linhuge-r7` = always scan, sealed campaign `a2a3a5`, rig `c557180b`, M=5/S=50, one leg each)
+/// reads the scan as 4 % ahead at 48 and 1.5 % behind at 56. An earlier commit of this branch took that as
+/// a crossing and shipped 48; it should not have, because a 4 % reading has to be compared with how far
+/// this instrument moves when *nothing differs*, and the widest same-shape band measured in this series is
+/// 6.5 % median / 17.5 % worst (`tmp/pole-ctl.py opt-bl0-r6c opt-blhuge-r6c bl`, 28 ids where both arms
+/// scan). Under that bar, "4 % ahead at 48, 1.5 % behind at 56" is a flat line, and a constant read off it
+/// is a coin flip dressed as a crossing.
 ///
-/// ```text
-///   len     1    2    3    7    8    9   15   16   31   36   40   48   56   64   72   88  104  128
-///   ratio 1.77 1.28 1.09 0.89 0.92 0.76 0.76 0.91 0.84 0.81 0.87 0.96 1.01 1.12 1.02 1.15 1.29 1.52
-/// ```
+/// Two things are true at once and both belong here. The pair's *own* control - its 21 `array_rank` ids,
+/// identical code on both arms - agrees to 0.20 % worst (`tmp/pole-ctl.py opt-lin0-r7 opt-linhuge-r7 lin`),
+/// which is the tightest reading of "nothing differs" available from those legs and would make 4 % look
+/// separable; the wider band comes from different legs. That disagreement between bands is not a licence to
+/// pick the flattering one. It says the two legs' noise floors are not the same quantity, and until a
+/// repeated pair says which one applies at these lengths, the constant stays where a wrong answer cannot
+/// cost anything: at 32, lengths 33..=56 do what `main` does.
 ///
-/// The control for that pair is its own `array_rank` ids, where both arms select the same shape: 21 of them,
-/// agreeing to a **0.20 %** worst case. Every ratio above is far outside that.
-///
-/// The top crossing sits between 48 (scan still 4 % ahead) and 56 (search 1.5 % ahead), so 48 is the last
-/// length with a measured win and the value that ships. The bottom crossing is [`LINEAR_SEARCH_MIN`].
+/// The scan's own wins inside the window are not in question - see [`contains`] for those, and note they
+/// are 8 %-24 %, an order of magnitude above any band here.
 ///
 /// Setting it to 0 forces core's search everywhere, which is what the crossover measurement does to get the
 /// other curve; setting it to `ARRAY_LIMIT` forces the scan everywhere and costs 20.5x at len 4096, which is
 /// what the other pole measured.
-const LINEAR_SEARCH_MAX: usize = 48;
+const LINEAR_SEARCH_MAX: usize = 32;
 
 /// Elements at or above this length: `contains` is allowed to scan at all. Below it, core's search.
 ///
-/// This end of the window is not symmetric with the top and it was not assumed to be - it is the same pole
-/// pair, read at the small end, where the scan loses: **1.77x at len 1, 1.28x at 2, 1.09x at 3**, and then
-/// the scan is ahead again from 7 on (0.89x). Absolute, at len 1: 133.2 ns per 64 probes to scan against
-/// 75.3 ns to search. That is 0.9 ns a probe of pure overhead, and it is the reason this constant exists:
-/// with only [`LINEAR_SEARCH_MAX`] in place, this branch was a *regression* against `main` at exactly the
-/// three lengths where a container is too short for either shape to matter, which is the kind of row that
-/// only shows up if someone actually benchmarks length 1.
+/// **PROVISIONAL.** 7 is the first length at which the round-7 pole pair measured the scan ahead, and 4, 5
+/// and 6 have no reading of their own - so this is the nearest measured neighbour, not a crossing. The
+/// `array_threshold` group samples 4, 5 and 6 now; when they read, this value moves to wherever the pair
+/// actually crosses and says so here.
 ///
-/// Why the scan is the slower one there: below one vector there is nothing to compare eight-wide, so the
-/// scan is [`any_eq_scalar`]'s loop over one to three elements, and a short trip around a loop with an
-/// accumulator costs more than the two or three instructions core spends on a one-to-three element search.
+/// It is 7 rather than 0 in the meantime because that is the direction with no downside: below the floor
+/// `contains` does what `main` does, so a wrong floor costs at most a few percent at three lengths, whereas
+/// the measured side of the choice is not small - the scan is **1.77x slower at len 1** (133.2 ns against
+/// 75.3 per 64 probes), 1.28x at 2, and 1.09x at 3, ahead from 7 at 0.89x. The first two of those are an
+/// order of magnitude above any noise band in this series; the third is borderline, which is another reason
+/// the boundary is the round-8 legs' business and not this paragraph's.
 ///
-/// 7 is where the measurement says the scan first wins. It is the floor that ships because every length
-/// below it is measured or bounded by a measured neighbour on the losing side; lengths 4, 5 and 6 have no
-/// point of their own yet, so they take the search. The `array_threshold` group now samples 4, 5 and 6, and
-/// if they come back on the scan's side this constant goes down to meet them.
+/// This end of the window is not symmetric with the top and it was not assumed to be. Why the scan is the
+/// slower one there: below one vector there is nothing to compare eight-wide, so the scan is
+/// [`any_eq_scalar`]'s loop over one to three elements, and a short trip around a loop with an accumulator
+/// costs more than the two or three instructions core spends on a one-to-three element search.
 ///
 /// Nothing in the test suite can tell you whether 7 is the right number here - both shapes are correct at
 /// every length, which is the point of a perf threshold - so `scan_and_search_agree_at_every_length` pins
@@ -183,15 +196,23 @@ const RANK_LINEAR_MAX: usize = 64;
 
 /// [`LINEAR_SEARCH_MIN`]'s counterpart for `rank`.
 ///
+/// **PROVISIONAL, and borrowed - this number has not been measured and must not be presented as if it had
+/// been.** 7 comes from `contains`' crossing, not `rank`'s: `count_le_scalar` is `any_eq_scalar` with `+`
+/// instead of `|`, so the loop being avoided at the short lengths is the same loop, and that analogy is the
+/// entire evidence. It is a weaker footing than [`LINEAR_SEARCH_MIN`] sits on, for two reasons that point the
+/// same way: the `rank` numbers this branch used to quote for its crossing were withdrawn when the
+/// hand-written search was deleted (they were read against a kernel that is no longer in the comparison),
+/// and `rank` is a different probe pattern from `contains` - which is the same argument that made these two
+/// operations separate constants so each pole pair keeps its own control, and it applies to the floor too.
+///
+/// The round-8 `rank0`/`rankhuge` legs at the `array_threshold` lengths are what replace it, and until they
+/// read, the shipped behaviour below 7 is `main`'s, so the exposure is a few percent at three lengths and
+/// not a regression.
+///
 /// Deliberately a separate constant rather than one shared floor: the two policies are swept independently
 /// (`rankhuge` forces this one to 0, `linhuge` forces [`LINEAR_SEARCH_MIN`]), and sharing would mean the
 /// `lin` pair's control - its `array_rank` ids, which are supposed to be identical code on both arms -
 /// quietly differs at the short lengths, which is precisely the thing that makes a pole pair unreadable.
-///
-/// The value is taken from the `contains` measurement rather than from `rank`'s own: `count_le_scalar` is
-/// `any_eq_scalar` with `+` instead of `|`, so the cost being avoided is the same loop, and `rank`'s own
-/// short-length leg is what replaces it. It is above 3 for the same reason and is expected to move with the
-/// round-8 `rank` legs.
 const RANK_LINEAR_MIN: usize = 7;
 
 /// If one side is more than this many times longer than the other, `is_subset`/`is_disjoint` binary

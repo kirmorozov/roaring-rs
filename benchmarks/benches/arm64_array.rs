@@ -378,10 +378,12 @@ fn contains(c: &mut Criterion) {
 /// the old ladder was seven points on the far side of a cliff it was built to find. Straddling `(128, 512]`
 /// now measures two lengths of core's search against each other, which is nothing.
 ///
-/// So the seven points sit between the last length the scan wins and the first it clearly loses, at
-/// spacing fine enough to place the top of the window (`LINEAR_SEARCH_MAX`, crossing measured between 48
-/// and 56) and, once `rank`'s own poles are re-run, `RANK_LINEAR_MAX` inside `(31, 64)`. 31, 64 and 128
-/// come from `SIZES`, so the full curve the two poles read is 31, 36, 40, 48, 56, 64, 72, 88, 104, 128.
+/// So the seven points sit between the last length the scan is read ahead and the first it is read behind,
+/// at spacing fine enough to place the top of the window (`LINEAR_SEARCH_MAX`: the round-7 pair reads 4 %
+/// ahead at 48 and 1.5 % behind at 56, which is not separated from this instrument's floor, so the constant
+/// stays at 32 until a repeated pair says otherwise) and, once `rank`'s own poles are re-run,
+/// `RANK_LINEAR_MAX` inside `(31, 64)`. 31, 64 and 128 come from `SIZES`, so the full curve the two poles
+/// read is 31, 36, 40, 48, 56, 64, 72, 88, 104, 128.
 ///
 /// **And three points at the other end of the window.** A scan loses at both ends - the round-7 `lin` poles
 /// read it 1.77x slower than core's search at len 1, 1.28x at 2 and 1.09x at 3, and ahead from 7 - so
