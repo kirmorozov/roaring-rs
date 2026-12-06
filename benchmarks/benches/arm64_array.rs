@@ -118,7 +118,13 @@ const PAIR_POOL: usize = 1024;
 
 /// How much container data a pairwise group is allowed to cycle through, in bytes. Sized to stay inside the
 /// Spark's per-core L2 (and inside a typical Graviton's), so every draw hits something the previous draw
-/// warmed. Below `len ≈ 512` this does not bind and the pool is the full `PAIR_POOL`.
+/// warmed. The full `PAIR_POOL` needs a pair to fit `512 KiB / 1024 = 512` bytes - two array containers of
+/// at most ~128 elements each - so the budget binds well before `len` reaches 512: roughly 256 distinct
+/// pairs at `len = 512`, 128 at 1024, and the `MIN_PAIRS` floor of 64 from ~2048 up (the arithmetic is
+/// `POOL_BUDGET / serialized pair footprint` floored to a power of two - `pairs_for`). Groups whose pair
+/// has a fixed long side are bound from their first row: every `array_skewed_search/4096_vs/*` row rotates
+/// 64 pairs because the 4096 side alone is ~8 KiB serialized. That depth is a property each row must state
+/// when it is read, because depth bounds what a row can prove about a predictor.
 const POOL_BUDGET: usize = 512 * 1024;
 
 /// Never rotate through fewer than this many pairs, however big they are. Sixty-four is the floor because
