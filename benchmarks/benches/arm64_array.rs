@@ -367,27 +367,38 @@ fn contains(c: &mut Criterion) {
 
 /// Lengths that exist only to place the scan/search crossing, and nothing else.
 ///
-/// Why a group of its own instead of more entries in `SIZES`: the crossing round 1 measured sits strictly
-/// *between* the two lengths this file has (`array_contains` scans 4x better than the search at 128 and 2.5x
-/// worse at 512; `array_rank` is 0.45x at 128 and 4.4x at 512). Every candidate constant in `(128, 512]`
-/// therefore selects the same code at every length in `SIZES` - the bench physically cannot tell 192 from 448,
-/// so no amount of re-running places the threshold. A constant chosen that way is a preference wearing a
-/// measurement. These seven lengths are the points that straddle it.
+/// **These lengths are not the ones this group shipped with.** It used to be `[160, 192, 224, 256, 320,
+/// 384, 448]`, chosen because round 1 read the crossing as sitting in `(128, 512]`: `array_contains`
+/// scanned 4x better than "the search" at 128 and 2.5x worse at 512. Both arms of that reading were
+/// measured against this module's hand-written branchless search, which round 6 then showed was 3.1x-4.0x
+/// slower than the standard library's at every length above the scan threshold (module docs in
+/// `array_store/search.rs`, with the table). A crossing measured against a kernel that should not have
+/// been in the comparison is that kernel's crossing, not the policy's. With the tier removed, the scan
+/// beats core's search at 8..31 and loses by 1.43x at 128, so the real crossing is inside `(32, 128]` and
+/// the old ladder was seven points on the far side of a cliff it was built to find. Straddling `(128, 512]`
+/// now measures two lengths of core's search against each other, which is nothing.
 ///
-/// They are a separate group rather than extra `SIZES` entries because cost is not free: `SIZES` multiplies
-/// across every group, including the 135 acceptance rows, so buying six points on one curve would make every
-/// future leg ~50 % longer. As a group they cost their own ids and nothing else, they are filterable apart
-/// (`array_threshold` is not a substring of any other group, and no other group's filter matches them), and
-/// they stay out of the acceptance set.
-const THRESHOLD_SIZES: [usize; 7] = [160, 192, 224, 256, 320, 384, 448];
+/// So the seven points sit between the last length the scan wins and the first it clearly loses, at
+/// spacing fine enough to place two constants at once (`LINEAR_SEARCH_MAX`, whose crossing is the same
+/// region, and `RANK_LINEAR_MAX`, whose data puts it in `(31, 64)`). 31, 64 and 128 come from `SIZES`, so
+/// the full curve the two poles read is 31, 36, 40, 48, 56, 64, 72, 88, 104, 128.
+///
+/// Why a group of its own instead of more entries in `SIZES`: cost is not free. `SIZES` multiplies across
+/// every group, including the acceptance rows, so buying seven points on one curve would make every future
+/// leg most again longer. As a group they cost their own ids and nothing else, they are filterable apart
+/// (`array_threshold` is not a substring of any other group, and no other group's filter matches them),
+/// and they stay out of the acceptance set.
+const THRESHOLD_SIZES: [usize; 7] = [36, 40, 48, 56, 72, 88, 104];
 
 /// The threshold curve itself: `contains` and `rank` at lengths where scan and search are close.
 ///
-/// Read it as a pair of legs, not one: `scan0` (never scan) against `scanhuge` (always scan) at the same
-/// lengths. Where the ratio crosses 1.0 is the length at which the two policies trade places, and that
-/// length is what `LINEAR_SEARCH_MAX` / `RANK_LINEAR_MAX` should encode. Comparing either leg to the
-/// committed configuration would not work: at these lengths the committed constant *is* one of the two
-/// policies, so one side of that comparison is a no-op row.
+/// Read it as pairs of legs, not one: `lin0` (contains never scans) against `linhuge` (contains always
+/// scans), and `rank0` against `rankhuge`, each pair at the same lengths. Where a pair's ratio crosses 1.0
+/// is the length at which the two policies trade places, and that length is what `LINEAR_SEARCH_MAX` /
+/// `RANK_LINEAR_MAX` should encode. Comparing either leg to the committed configuration would not work: at
+/// these lengths the committed constant *is* one of the two policies, so one side of that comparison is a
+/// no-op row. The two pairs are separate legs rather than one `scan0`/`scanhuge` pair because the constants
+/// are separate decisions, and round 6 showed they land in different places.
 ///
 /// Shapes are the same three the real groups use - a present key, an absent key, and `rank` - because the
 /// absent case is the one that walks the whole container before it can answer, and that is where a scan's
