@@ -220,80 +220,119 @@ pub(crate) fn search_upper(array: &[u16], key: u16) -> usize {
 ///
 /// Dispatched like the rest of this module's vector code: one `Level` lookup, then the generic body
 /// compiled for that level's target features. See [`any_eq_impl`] for why the loop is written as lane
-/// compares feeding an accumulator rather than as a Rust-level `||`.
+/// compares feeding an accumulator rather than as a Rust-level `||`, and [`any_eq_scalar`] for why the
+/// lookup is skipped entirely below one vector.
 #[inline]
 pub(crate) fn any_eq(array: &[u16], key: u16) -> bool {
+    if array.len() < 8 {
+        return any_eq_scalar(array, key);
+    }
     dispatch!(level(), simd => any_eq_impl(simd, array, key))
 }
 
-/// Whether `key` occurs in `array`, scanning eight elements at a time.
+/// Whether `key` occurs in `array`, scanning eight elements at a time. Caller guarantees `len >= 8`.
 ///
-/// `|` rather than `||`, in both the vector and the tail loop: every comparison is independent, so
-/// this is eight lane compares and one test per iteration instead of a chain of conditional branches.
-/// Bailing out early on the first match is exactly what this avoids, and at the lengths this is used at
-/// (`<= LINEAR_SEARCH_MAX`) the early exit would be mispredicted more often than it pays.
+/// `|` rather than `||`: every comparison is independent, so this is eight lane compares and one test
+/// per iteration instead of a chain of conditional branches.
 ///
 /// This used to be a plain `for &value in array { found |= value == key }`, which looked like the
 /// vectorized scan this comment described and was not one: the scan kernels contributed no `pcmpeqw`
 /// and no `popcnt` to the library until they were written against `fearless_simd` (see the module doc
 /// for the counting). A comment claiming "the scan is a couple of vector compares" is not evidence that
 /// it is one.
+///
+/// # The test on `found` comes last, and that is a measured decision
+///
+/// Until now this loop accumulated the chunks and then did `if found != 0 { return true }` before the
+/// tail, on the reasoning that returning as early as possible is what `|`-instead-of-`||` is for. It is
+/// not: `|` removed the branch *inside* the loop and left a branch *after* it, and the branch after is
+/// the one whose outcome depends on the key. The bench caught it by comparing two shapes of the same
+/// kernel over the same 1024-key pool:
+///
+/// ```text
+///   array_contains/present/15   427.0 ns      array_contains/absent/15   145.4 ns
+///   array_contains/present/31   318.3 ns      array_contains/absent/31   183.6 ns
+///   array_contains/present/16   153.1 ns      array_contains/absent/16   153.1 ns
+/// ```
+///
+/// (one leg of the sealed campaign `a2a3a5`, `rig=c557180b`, M=5/S=50, screening grade: the *pattern* is
+/// the claim, the individual ns are not). A scan that never exits early costs the same whether the key
+/// is there or not, so present and absent should agree. They agree exactly at 8 and 16 - lengths with no
+/// remainder, where "found" is always true for a present key and the branch is perfectly predicted - and
+/// diverge by 2.9x and 1.7x at 15 and 31. Those are the lengths with a non-empty tail, where the branch's
+/// outcome is the key's business and not the code's: a present key sits in the chunked part with
+/// probability `8*floor(len/8)/len` (8/15 at len 15, 24/31 at len 31) and in the tail otherwise, so at len
+/// 15 the branch is a coin flip, and a coin flip per probe at these lengths is worth more than every
+/// vector compare in the function. `count_le`, which has no such branch, shows no such split (`rank/15`
+/// 196.4 against `rank/16` 181.8), which is what makes this a comparison of two shapes rather than an
+/// excuse. `present/7` was never slow (144.8) for the same reason: at len 7 there is no chunked part, so
+/// the branch was always not-taken and always predicted.
+///
+/// So the tail's vector is now always taken and always OR-ed in, and the single test on `found` is the
+/// only branch left. Testing the overlapping final vector cannot change an OR: at `len >= 8` it re-tests
+/// up to seven elements the loop already tested, and re-testing an element in an OR is a no-op. The cost
+/// is one extra vector compare and a `cnt`-free OR; the gain is that nothing in this function reads the
+/// key to decide where to go next.
 #[simd]
 fn any_eq_impl<S: Simd>(simd: S, array: &[u16], key: u16) -> bool {
+    debug_assert!(array.len() >= 8, "any_eq_impl is the >= 8 path; any_eq gates below it");
     let keyv = u16x8::splat(simd, key);
-    let (chunks, remainder) = array.as_chunks::<8>();
     let mut found = 0u64;
-    for chunk in chunks {
+    for chunk in array.as_chunks::<8>().0 {
         // `& 0xff` for the same reason `count_le_impl` does it: the mask type is wide enough for the
         // widest level, so a lane that does not exist is defined rather than guaranteed to read zero -
         // and here a stray bit is not a miscount, it is a `contains` that answers true.
         found |= u16x8::from_slice(simd, chunk).simd_eq(keyv).to_bitmask() & 0xff;
     }
-    if found != 0 {
-        return true;
-    }
-    scan_tail_eq(simd, keyv, key, array, remainder)
+    // Not guarded by `if found != 0`, which is the whole point of this function's shape. `array.len() >= 8`
+    // makes `array[len - 8..]` in bounds with no mask and no branch.
+    found |= u16x8::from_slice(simd, &array[array.len() - 8..]).simd_eq(keyv).to_bitmask() & 0xff;
+    found != 0
 }
 
-/// The elements left over by [`any_eq_impl`]'s vector loop, without a branch per element.
+/// Whether `key` occurs in `array`, for arrays too short to contain a whole vector.
 ///
-/// This used to be `remainder.contains(&key)` on the argument that seven scalar compares are cheaper than
-/// building a mask. They are not, and the bench measured it: `array_contains/present` costs **502.3 ns at
-/// len 7** (no vector, seven compares) against **119.7 ns at len 8** (one vector, no tail), and the same
-/// step at 15 vs 16 (584.7 / 137.7) and 31 vs 16 (387.6 / 137.7). Seven extra compares cost more than three
-/// whole vectors do, because `contains` exits early and each early exit is a branch on a key the predictor
-/// has not seen - mispredict scale, not compare scale. (Those are round-1 screening figures, M=5/S=50 on one
-/// leg, so the *shape* is the claim: a time that tracks the tail's length rather than the array's. The
-/// quotable numbers come from the acceptance series.)
+/// This is a length gate, not a value gate: `any_eq` asks it once per call, on a quantity the caller's
+/// loop does not change, so it predicts perfectly. What it buys is the way *in*. Going through
+/// [`dispatch`] to discover that there is nothing to vectorize costs about as much as the scan itself at
+/// these lengths - `array_contains/present/1` read 153.2 ns and `array_rank/rank/1` 216.9 ns on the
+/// sealed campaign's committed leg against `head`'s 75.2 and 108.2, at a length where the actual work is
+/// one compare.
 ///
-/// At `len >= 8` the fix is to compare the *overlapping* final vector, `array[len - 8..]`, which is always in
-/// bounds and needs no mask: re-testing up to seven elements the loop already tested cannot change an OR.
-/// Below 8 there is no full vector to overlap, so the fold is what removes the branch instead.
+/// The fold is `|`, not `||`, for the same reason the vector loop is: the value of each compare is wanted
+/// and the control flow is not. This is also where the scan's original bug report belongs - the pre-history
+/// is that `remainder.contains(&key)` stood here, on the argument that seven scalar compares are cheaper
+/// than building a mask, and `array_contains/present` cost **502.3 ns at len 7** against **119.7 ns at
+/// len 8** (round-1 screening figures, one leg; the shape is the claim, and it is a time that tracks the
+/// tail's length rather than the array's). A fold removes the branch; the overlapping-vector trick that
+/// removed it above 8 could not, because below 8 there is no full vector to overlap.
 #[inline]
-fn scan_tail_eq<S: Simd>(
-    simd: S,
-    keyv: u16x8<S>,
-    key: u16,
-    array: &[u16],
-    remainder: &[u16],
-) -> bool {
-    if remainder.is_empty() {
-        return false;
-    }
-    if array.len() >= 8 {
-        return u16x8::from_slice(simd, &array[array.len() - 8..]).simd_eq(keyv).to_bitmask()
-            & 0xff
-            != 0;
-    }
-    // `|` rather than `||`, and a fold rather than `contains`: the value of each compare is needed, the
-    // control flow is not.
-    remainder.iter().fold(false, |found, &value| found | (value == key))
+fn any_eq_scalar(array: &[u16], key: u16) -> bool {
+    debug_assert!(array.len() < 8);
+    array.iter().fold(0u8, |found, &value| found | u8::from(value == key)) != 0
 }
 
 /// How many elements of `array` are <= `key`, by scanning and accumulating.
 #[inline]
 pub(crate) fn count_le(array: &[u16], key: u16) -> usize {
+    // Same length gate as [`any_eq`], same reason: at these lengths the `Level` lookup is the cost, not
+    // the compare. `rank` reaches this path for every key at `len <= RANK_LINEAR_MAX`, so it pays that
+    // lookup on every probe - `array_rank/rank/1` measured 216.9 ns against `head`'s 108.2.
+    if array.len() < 8 {
+        return count_le_scalar(array, key);
+    }
     dispatch!(level(), simd => count_le_impl(simd, array, key))
+}
+
+/// How many elements of `array` are <= `key`, for arrays too short to hold a whole vector.
+///
+/// A fold with `+` on the comparison's `u8`, which is what `count_le_impl` accumulates per vector
+/// (`count_ones` of the lane mask) reduced to its one-element case. No early exit: `rank` needs the
+/// count, not a found/not-found, so there is nothing to exit to.
+#[inline]
+fn count_le_scalar(array: &[u16], key: u16) -> usize {
+    debug_assert!(array.len() < 8);
+    array.iter().fold(0usize, |acc, &value| acc + usize::from(value <= key))
 }
 
 /// As [`count_le`], eight elements at a time.
@@ -303,6 +342,7 @@ pub(crate) fn count_le(array: &[u16], key: u16) -> usize {
 /// `POPCNT`/`CNT` exists. Same reason as [`any_eq_impl`] for not writing this as a Rust-level loop.
 #[simd]
 fn count_le_impl<S: Simd>(simd: S, array: &[u16], key: u16) -> usize {
+    debug_assert!(array.len() >= 8, "count_le_impl is the >= 8 path; count_le gates below it");
     let keyv = u16x8::splat(simd, key);
     let (chunks, remainder) = array.as_chunks::<8>();
     let mut count = 0usize;
@@ -313,17 +353,29 @@ fn count_le_impl<S: Simd>(simd: S, array: &[u16], key: u16) -> usize {
         let mask = u16x8::from_slice(simd, chunk).simd_le(keyv).to_bitmask();
         count += (mask & 0xff).count_ones() as usize;
     }
-    scan_tail_le(simd, keyv, key, array, remainder, count)
+    scan_tail_le(simd, keyv, array, remainder, count)
 }
 
 /// The elements left over by [`count_le_impl`]'s vector loop, without double-counting the ones the loop
-/// already summed.
+/// already summed. Caller guarantees `len >= 8`, which is what makes the overlap below always in bounds.
 ///
-/// Same reason as [`scan_tail_eq`] for not leaving this to a scalar loop - the tail's cost is a branch per
-/// element, and `rank` pays it on every key: `array_rank/rank` reads **307.4 ns at len 31** (three vectors
-/// plus a seven-element tail) against **190.4 ns at len 16** for two vectors and no tail, and 201.3 ns at
-/// len 7 against 155.9 ns at len 8 - fewer elements, more time, which is the tail and not the work.
-/// (Screening-grade figures, same caveat as [`scan_tail_eq`].)
+/// Not left to a scalar loop because the tail's cost is a branch per element and `rank` pays it on every
+/// key. What that cost was, measured twice on the same ids over the same 1024-key pool:
+///
+/// ```text
+///                        pre-fix (round 1)   tail as overlapping vector (round 6)
+///   rank/len  7               201.3                    217.2
+///   rank/len  8               155.9                    151.9
+///   rank/len 31               307.4                    266.2
+///   rank/len 16               190.4                    181.8
+/// ```
+///
+/// (one leg each, sealed campaign `a2a3a5`, `rig=c557180b`, M=5/S=50: screening grade, so the columns are
+/// comparable in *shape* and not in absolute ns, and cross-round drift is ±13 %.) The fix moved `rank` at
+/// 31 down by an eighth and left the pattern - a len just below a multiple of eight is the expensive one -
+/// which is what says the tail was the thing and not the array. `rank` at 7 still costs more than at 8
+/// because at 7 the whole array is a tail; that one is [`count_le_scalar`]'s case now, and the gate there
+/// is what has to make it cheap.
 ///
 /// The overlapping final vector cannot simply be summed here, because the `8 - r` elements it shares with the
 /// loop would be counted twice. So the mask is shifted: the remainder is exactly the last `r` lanes of that
@@ -334,25 +386,22 @@ fn count_le_impl<S: Simd>(simd: S, array: &[u16], key: u16) -> usize {
 fn scan_tail_le<S: Simd>(
     simd: S,
     keyv: u16x8<S>,
-    key: u16,
     array: &[u16],
     remainder: &[u16],
     mut count: usize,
 ) -> usize {
+    debug_assert!(array.len() >= 8, "count_le gates below one vector, so the overlap is in bounds");
     let left = remainder.len();
     if left == 0 {
         return count;
     }
-    if array.len() >= 8 {
-        let mask = u16x8::from_slice(simd, &array[array.len() - 8..]).simd_le(keyv).to_bitmask();
-        // `& 0xff` *before* the shift, so a lane above this vector's eight cannot be shifted down into the
-        // count. After the shift at most `left` bits can remain - bits 0..=7 moved down by `8 - left` - so
-        // nothing has to be masked off afterwards. (That mask is not forgotten, it is provably empty: a
-        // mutation test that deletes it finds no test to fail it.)
-        count += ((mask & 0xff) >> (8 - left)).count_ones() as usize;
-        return count;
-    }
-    remainder.iter().fold(count, |acc, &value| acc + (value <= key) as usize)
+    let mask = u16x8::from_slice(simd, &array[array.len() - 8..]).simd_le(keyv).to_bitmask();
+    // `& 0xff` *before* the shift, so a lane above this vector's eight cannot be shifted down into the
+    // count. After the shift at most `left` bits can remain - bits 0..=7 moved down by `8 - left` - so
+    // nothing has to be masked off afterwards. (That mask is not forgotten, it is provably empty: a
+    // mutation test that deletes it finds no test to fail it.)
+    count += ((mask & 0xff) >> (8 - left)).count_ones() as usize;
+    count
 }
 
 /// Whether `key` is in the sorted `array`.
@@ -836,15 +885,24 @@ mod tests {
         /// (`RANK_LINEAR_MAX` 64), so a tail wrong by one lane shows up as a `rank` wrong by one on every
         /// key, not as a rare miscount. Probes are anchored on the last eight elements - the region the
         /// overlapping final vector re-tests - at the element, one below it, and one above.
+        ///
+        /// The lower bound is 1 and not 8, which it was before: below one vector the kernels take a path of
+        /// their own ([`any_eq_scalar`], [`count_le_scalar`]) with no vector to overlap and no mask to shift,
+        /// and a range that starts at 8 cannot reach it. Widths 1..=7 therefore get tested in two regimes -
+        /// as a remainder of a longer array, and as the whole array - which is the same distinction the
+        /// measured sawtooth turned on (`present/15` 427.0 ns against `present/16` 153.1 ns).
         #[test]
         fn proptest_scan_tails_match_references(
-            len in 8usize..=72,
+            len in 1usize..=72,
             offset in 0usize..16,
             lane in 0usize..8,
         ) {
             let array = spread(len, offset);
             let last = len - 1;
-            for &anchor in &[array[last - lane], array[last]] {
+            // `lane` counts back from the end. Below eight elements the array *is* the tail, so clamp rather
+            // than wrap: the probe geometry is then the same one the >= 8 case gets, instead of this test
+            // quietly skipping every length a vector does not cover.
+            for &anchor in &[array[last - lane.min(last)], array[last]] {
                 for probe in [anchor, anchor.saturating_sub(1), anchor.saturating_add(1)] {
                     prop_assert_eq!(
                         any_eq(&array, probe),
