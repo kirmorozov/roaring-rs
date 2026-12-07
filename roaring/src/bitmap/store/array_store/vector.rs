@@ -37,8 +37,22 @@ pub(crate) const LANES: usize = 8;
 
 /// The SIMD level to use.
 ///
-/// With `std`, this is detected at runtime on x86/x86-64 (and cached by `fearless_simd`).
-/// Otherwise, it is determined by the target features enabled at compile time.
+/// The target architecture decides this first and the `std` feature second, the spine
+/// `README.md`'s SIMD section uses. `fearless_simd`'s `Level::new()` asks the CPU only under
+/// `cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))`; on any other
+/// target - aarch64 included, `std` on or off - it returns `Level::baseline()`, its "strongest
+/// statically supported level", fixed by the compile-time target features. Upstream says so
+/// itself ("targets other than x86 do not perform any runtime detection") and tests it, in
+/// `level_new_uses_baseline_outside_x86`.
+///
+/// Which on arm64 means NEON, and never SVE: the aarch64 arm of `baseline()` is `Neon` whenever
+/// `target_feature = "neon"`, and rustc enables that by default for `aarch64-unknown-linux-gnu` -
+/// `-C target-cpu=generic` included, so `rustc --print cfg` shows it without being asked. `Level`
+/// has no SVE level to return at all. The SVE2 paths reachable from here are only the hand-written
+/// kernels in `store::aarch64` and the walks in this module that call them, gated by that module's
+/// own `is_aarch64_feature_detected!("sve2")` check. So an arm64 difference belongs to that
+/// check or to the compile-time features, and never to runtime detection - `report_cpu_features`
+/// prints both halves (`cfg_sve2=false cfg_neon=true`) in the arm64 jobs.
 #[inline]
 fn level() -> Level {
     #[cfg(feature = "std")]
