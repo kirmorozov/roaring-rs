@@ -259,6 +259,8 @@ fn and_gate(lhs: &[u16], rhs: &[u16], visitor: &mut impl BinaryOperationVisitor,
 /// Returns `None` if `visitor` is not a counter, so that the caller can take the portable path;
 /// the consumed chunk indices otherwise. This is a function rather than a branch in [`and`]
 /// because the counter borrow has to be over before the visitor is used again.
+///
+/// [`CardinalityCounter`]: crate::bitmap::store::array_store::visitor::CardinalityCounter
 #[cfg(target_arch = "aarch64")]
 fn and_count_sve2(
     lhs: &[u16],
