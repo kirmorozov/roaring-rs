@@ -108,14 +108,12 @@ pub(crate) mod sve2 {
 
     /// The number of lanes of `a` that also appear in `b`.
     ///
-    /// This is what a [`CardinalityCounter`](super::super::array_store::visitor::CardinalityCounter)
-    /// wants, so the membership predicate is counted where `MATCH` produces it: no weights, no
-    /// reduce, no compress.
+    /// This is what a `CardinalityCounter` wants, so the membership predicate is counted where
+    /// `MATCH` produces it: no weights, no reduce, no compress.
     ///
     /// ### Safety
     ///
-    /// The CPU must implement SVE2, and `a` and `b` must each be readable for [`LANES`](super::LANES)
-    /// `u16`.
+    /// The CPU must implement SVE2, and `a` and `b` must each be readable for [`LANES`] `u16`.
     ///
     /// Registers the block kills: `x0`, `z0`, `z1` (as `v0`, `v1`) and `p0`, `p1`.
     // `#[inline]` rather than `#[inline(always)]`: rustc rejects the latter together with
@@ -151,11 +149,11 @@ pub(crate) mod sve2 {
     ///
     /// `found` is the running "already seen in `rhs`" mask of the difference kernel: one `u16`
     /// per lane, all ones where the lane has been seen. `dst` must have room for
-    /// [`LANES`](super::LANES) `u16`, all of which are written.
+    /// [`LANES`] `u16`, all of which are written.
     ///
     /// ### Safety
     ///
-    /// The CPU must implement SVE2, `a` must be readable for [`LANES`](super::LANES) `u16` and
+    /// The CPU must implement SVE2, `a` must be readable for [`LANES`] `u16` and
     /// `dst` writable for the same.
     ///
     /// Registers the block kills: `x0`, `z1`-`z3` (as `v1`-`v3`) and `p0`, `p1`. `z0` arrives as
@@ -211,8 +209,7 @@ pub(crate) mod sve2 {
     ///
     /// ### Safety
     ///
-    /// The CPU must implement SVE2, and `a` and `b` must each be readable for
-    /// [`LANES`](super::LANES) `u16`.
+    /// The CPU must implement SVE2, and `a` and `b` must each be readable for [`LANES`] `u16`.
     ///
     /// Registers the block kills: `z1`-`z3` (as `v1`-`v3`) and `p0`, `p1`; `z0` is `found` in and
     /// out (`inout`), merged into by the `ORR`.
