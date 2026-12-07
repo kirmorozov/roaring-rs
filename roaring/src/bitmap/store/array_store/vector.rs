@@ -8,9 +8,10 @@
 //! to PCMPESTRM while a zero may be present) where SSE4.2 is available. Other SIMD levels use a
 //! portable all-pairs comparison (see `matrix_cmp_u16`) instead.
 //!
-//! The public functions select a SIMD level at runtime with `fearless_simd::dispatch!`, and call
-//! implementations generic over the SIMD level. Those are annotated with `#[simd]`, so that they
-//! are compiled with the matching target features enabled.
+//! The public functions pick a SIMD level (at runtime on x86 and x86-64 with `std`,
+//! at compile time on every other target - see `level()`) and call implementations generic
+//! over that level. Those are annotated with `#[simd]`, so that they are compiled with the
+//! matching target features enabled.
 //!
 //! The small helpers they call are `#[inline(always)]` rather than `#[simd]`: they get the target
 //! features by being inlined, and `#[simd]` does not force inlining, which can leave them out of
