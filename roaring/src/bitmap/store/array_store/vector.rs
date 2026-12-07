@@ -18,9 +18,9 @@
 //!
 //! On aarch64 there is a third layer in front of both: when the CPU has SVE2, `and` and `sub`
 //! walk the same chunks against the kernels in `store::aarch64`, which replace the all-pairs
-//! comparison with one `MATCH` (the PCMPISTRM equivalent) and hand the packed block to
-//! [`BinaryOperationVisitor::visit_packed`]. fearless_simd has no SVE backend and cannot express a
-//! predicate, so those kernels are hand-written asm over pointers.
+//! comparison with one `MATCH` (the PCMPISTRM equivalent) and hand the packed block to a
+//! [`BinaryOperationVisitor`] via its `visit_packed`. fearless_simd has no SVE backend and cannot
+//! express a predicate, so those kernels are hand-written asm over pointers.
 
 use super::scalar;
 use crate::bitmap::store::array_store::visitor::BinaryOperationVisitor;
